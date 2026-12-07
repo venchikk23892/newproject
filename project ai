@@ -1,0 +1,259 @@
+
+import pygame
+import random
+import sys
+
+pygame.init()
+
+WIDTH = 1000
+HEIGHT = 700
+
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("СВОЙ МАГАЗИН")
+
+clock = pygame.time.Clock()
+
+font = pygame.font.SysFont("arial", 24)
+big_font = pygame.font.SysFont("arial", 50, bold=True)
+
+# Цвета
+WHITE = (255, 255, 255)
+BLACK = (30, 30, 30)
+GREEN = (65, 170, 90)
+BLUE = (70, 130, 200)
+GRAY = (150, 150, 150)
+BROWN = (140, 90, 50)
+YELLOW = (255, 210, 60)
+
+# Игрок
+player = pygame.Rect(450, 400, 40, 40)
+speed = 5
+
+# Деньги и товары
+money = 5000
+products = 10
+sold = 0
+
+# Покупатели
+customers = []
+customer_timer = 0
+
+# Состояние игры
+game_state = "menu"
+shop_open = False
+
+# Объекты магазина
+shelf = pygame.Rect(100, 150, 180, 70)
+fridge = pygame.Rect(700, 150, 180, 70)
+cashier = pygame.Rect(450, 150, 100, 70)
+stock = pygame.Rect(100, 500, 130, 80)
+
+def draw_text(text, x, y, color=BLACK, font_size=None):
+    current_font = font
+    if font_size:
+        current_font = pygame.font.SysFont("arial", font_size)
+    image = current_font.render(str(text), True, color)
+    screen.blit(image, (x, y))
+
+
+def draw_player():
+    pygame.draw.rect(screen, BLUE, player, border_radius=8)
+    pygame.draw.circle(screen, WHITE, (player.centerx, player.y + 10), 5)
+
+
+def draw_shop():
+    screen.fill((235, 230, 210))
+
+    # Пол
+    pygame.draw.rect(screen, (215, 205, 180), (0, 100, WIDTH, 600))
+
+    # Полки
+    pygame.draw.rect(screen, BROWN, shelf, border_radius=8)
+    pygame.draw.rect(screen, BROWN, fridge, border_radius=8)
+    pygame.draw.rect(screen, GRAY, cashier, border_radius=8)
+    pygame.draw.rect(screen, (120, 75, 40), stock, border_radius=8)
+
+    draw_text("ПОЛКА", 145, 170, WHITE)
+    draw_text("ХОЛОДИЛЬНИК", 705, 170, WHITE)
+    draw_text("КАССА", 470, 170, WHITE)
+    draw_text("СКЛАД", 130, 525, WHITE)
+
+    # Товары на полках
+    for i in range(min(products, 8)):
+        x = 115 + i * 19
+        pygame.draw.circle(screen, YELLOW, (x, 205), 7)
+
+    # Стены
+    pygame.draw.rect(screen, (90, 140, 100), (0, 0, WIDTH, 100))
+
+    draw_text("СВОЙ МАГАЗИН", 20, 25, WHITE, 35)
+    draw_text("Деньги: " + str(money) + " монет", 700, 25, WHITE)
+    draw_text("Товары: " + str(products), 700, 55, WHITE)
+
+    draw_player()
+
+    # Покупатели
+    for customer in customers:
+        pygame.draw.circle(screen, (220, 120, 140),
+                           (customer["x"], customer["y"]), 17)
+        pygame.draw.circle(screen, WHITE,
+                           (customer["x"] - 5, customer["y"] - 5), 4)
+
+
+def create_customer():
+    customers.append({
+        "x": 950,
+        "y": random.randint(300, 550),
+        "target": random.choice(["shelf", "fridge", "cashier"]),
+        "speed": random.randint(1, 2)
+    })
+
+
+def update_customers():
+    global money, products, sold
+
+    for customer in customers[:]:
+        if customer["target"] == "shelf":
+            target_x, target_y = 190, 280
+        elif customer["target"] == "fridge":
+            target_x, target_y = 790, 280
+        else:
+            target_x, target_y = 500, 280
+
+        if customer["x"] > target_x:
+            customer["x"] -= customer["speed"]
+        elif customer["x"] < target_x:
+            customer["x"] += customer["speed"]
+
+        if customer["y"] > target_y:
+            customer["y"] -= customer["speed"]
+        elif customer["y"] < target_y:
+            customer["y"] += customer["speed"]
+
+        if abs(customer["x"] - target_x) < 5 and abs(customer["y"] - target_y) < 5:
+            if customer["target"] != "cashier":
+                customer["target"] = "cashier"
+            else:
+                if products > 0:
+                    products -= 1
+                    money += random.randint(80, 150)
+                    sold += 1
+                customers.remove(customer)
+
+
+def main_menu():
+    screen.fill((40, 65, 85))
+
+    title = big_font.render("СВОЙ МАГАЗИН", True, WHITE)
+    screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 180))
+
+    pygame.draw.rect(screen, GREEN, (350, 320, 300, 65), border_radius=12)
+    draw_text("НОВАЯ ИГРА", 420, 338, WHITE)
+
+    pygame.draw.rect(screen, (180, 70, 70), (350, 420, 300, 65), border_radius=12)
+    draw_text("ВЫХОД", 455, 438, WHITE)
+
+    draw_text("Управление: WASD или стрелки", 340, 540, WHITE)
+
+
+running = True
+
+while running:
+    clock.tick(60)
+
+    mouse = pygame.mouse.get_pos()
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+        if game_state == "menu":
+            if event.type == pygame.MOUSEBUTTONDOWN:
+                if 350 <= mouse[0] <= 650:
+                    if 320 <= mouse[1] <= 385:
+                        money = 5000
+                        products = 10
+                        sold = 0
+                        customers.clear()
+                        player.x = 450
+                        player.y = 400
+                        game_state = "game"
+
+                    elif 420 <= mouse[1] <= 485:
+                        running = False
+
+        elif game_state == "game":
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    game_state = "pause"
+
+                if event.key == pygame.K_e:
+                    if player.colliderect(stock.inflate(60, 60)):
+                        if money >= 200:
+                            money -= 200
+                            products += 5
+
+                    if player.colliderect(cashier.inflate(60, 60)):
+                        shop_open = not shop_open
+
+    if game_state == "game":
+        keys = pygame.key.get_pressed()
+
+        if keys[pygame.K_w] or keys[pygame.K_UP]:
+            player.y -= speed
+        if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+            player.y += speed
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+            player.x -= speed
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+            player.x += speed
+
+        player.clamp_ip(pygame.Rect(0, 100, WIDTH, 600))
+
+        if shop_open:
+            customer_timer += 1
+
+            if customer_timer >= 180:
+                create_customer()
+                customer_timer = 0
+
+            update_customers()
+
+        draw_shop()
+
+        if shop_open:
+            draw_text("МАГАЗИН ОТКРЫТ", 20, 110, GREEN)
+        else:
+            draw_text("МАГАЗИН ЗАКРЫТ", 20, 110, (180, 50, 50))
+
+        draw_text("E - взаимодействие", 20, 650)
+
+        if player.colliderect(stock.inflate(60, 60)):
+            draw_text("Нажми E: купить 5 товаров за 200 монет", 250, 620)
+
+        if player.colliderect(cashier.inflate(60, 60)):
+            draw_text("Нажми E: открыть/закрыть магазин", 250, 620)
+
+        draw_text("Продано товаров: " + str(sold), 750, 650)
+
+    elif game_state == "menu":
+        main_menu()
+
+    elif game_state == "pause":
+        draw_shop()
+        pygame.draw.rect(screen, (40, 40, 40), (300, 250, 400, 200),
+                         border_radius=15)
+        draw_text("ПАУЗА", 430, 275, WHITE, 40)
+        draw_text("ESC - продолжить", 390, 350, WHITE)
+        draw_text("Q - главное меню", 390, 390, WHITE)
+
+        keys = pygame.key.get_pressed()
+        if keys[pygame.K_ESCAPE]:
+            game_state = "game"
+        if keys[pygame.K_q]:
+            game_state = "menu"
+
+    pygame.display.flip()
+
+pygame.quit()
+sys.exit()
