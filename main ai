@@ -1,0 +1,2633 @@
+# -*- coding: utf-8 -*-
+"""
+CAR MECHANIC SIMULATOR — Симулятор автосервиса
+================================================
+Учебный проект на Python + Pygame.
+
+Устройство программы (для объяснения преподавателю):
+  * Константы и данные (модели авто, неисправности, улучшения)  — в начале файла.
+  * Функции рисования: render_car (автомобили) и draw_person (люди) — графика рисуется кодом,
+    поэтому игра работает без внешних картинок.
+  * Классы:
+      AudioManager — синтез звуков, музыка, озвучка (pyttsx3 / готовые файлы edge-tts), субтитры.
+      SaveManager  — сохранение/загрузка JSON.
+      Player, Customer, Employee — персонажи (игрок, клиенты, сотрудники с простым ИИ).
+      Car          — автомобиль (модель, цвет, неисправности, анимации капота и движения).
+      Garage       — автосервис: рабочие места, оборудование, фон, освещение, день/ночь.
+      Shop         — каталог запчастей, улучшений и сотрудников.
+      MiniGame и наследники — мини-игры ремонта.
+      Game         — главный класс: состояния, ввод, логика, интерфейс.
+Ремонт — это упрощённые игровые головоломки, а не реальные технические инструкции.
+"""
+import os
+import sys
+import json
+import math
+import random
+import time
+import array
+import queue
+import threading
+
+import pygame
+
+try:                                   # озвучка необязательна: без pyttsx3 игра покажет субтитры
+    import pyttsx3
+except Exception:                      # noqa
+    pyttsx3 = None
+
+# ----------------------------------------------------------------------------------------------
+# ПУТИ И КОНСТАНТЫ
+# ----------------------------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SAVE_DIR = os.path.join(BASE_DIR, "saves")
+VOICE_DIR = os.path.join(BASE_DIR, "assets", "voices")
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+W, H = 1280, 720            # виртуальное разрешение (окно масштабируется под любой размер)
+FPS = 60
+HUD_H = 56                  # высота верхней панели
+
+# Палитра: графит + оранжевый и синий акценты
+C_BG = (22, 24, 29)
+C_PANEL = (40, 44, 52)
+C_PANEL2 = (54, 59, 70)
+C_LINE = (72, 78, 90)
+C_ORANGE = (255, 140, 40)
+C_BLUE = (70, 155, 255)
+C_TEXT = (236, 239, 245)
+C_DIM = (150, 157, 172)
+C_GREEN = (90, 205, 120)
+C_RED = (235, 80, 80)
+C_GOLD = (255, 205, 70)
+
+# Геометрия автосервиса
+BAY_POS = [(400, 200), (660, 200), (920, 200), (400, 410), (660, 410), (920, 410)]
+BAY_SIZE = (240, 150)
+LANE_Y = 545                         # «дорога» внутри сервиса, по ней заезжают машины
+GATE_X = -230                        # за левым краем экрана
+DESK = pygame.Rect(40, 548, 200, 58)
+DOOR = (330, 712)                    # дверь для клиентов
+QUEUE = [(110, 650), (165, 650), (220, 650)]
+SOFA = [(70, 440), (115, 440), (160, 440)]
+EMP_HOME = [(1080, 640), (1130, 660), (1180, 640), (1230, 660)]
+
+
+def clamp(v, a, b):
+    return max(a, min(b, v))
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def shade(c, f):
+    return tuple(int(clamp(v * f, 0, 255)) for v in c[:3])
+
+
+def money(v):
+    return f"{int(v):,}".replace(",", " ") + " тг"
+
+
+# ----------------------------------------------------------------------------------------------
+# ДАННЫЕ ИГРЫ
+# ----------------------------------------------------------------------------------------------
+# Классы автомобилей и множитель стоимости обслуживания
+CAR_CLASSES = {"Седан": 1.0, "Внедорожник": 1.3, "Спорт": 1.8,
+               "Электро": 1.5, "Ретро": 1.4, "Премиум": 2.2}
+
+# 16 вымышленных моделей: (название, класс, минимальная репутация для появления)
+CAR_MODELS = [
+    ("Астра Н1", "Седан", 0), ("Каверо Т", "Седан", 0), ("Лиман С5", "Седан", 5),
+    ("Тундра Х", "Внедорожник", 10), ("Горец 4x4", "Внедорожник", 20), ("Вайкен Р", "Внедорожник", 32),
+    ("Молния GT", "Спорт", 40), ("Фурия RS", "Спорт", 55),
+    ("Вольта Э1", "Электро", 25), ("Эколь Нова", "Электро", 35),
+    ("Старт-57", "Ретро", 8), ("Ласточка-62", "Ретро", 15), ("Комета-70", "Ретро", 28),
+    ("Император Люкс", "Премиум", 45), ("Сенатор V12", "Премиум", 60), ("Аристократ Z", "Премиум", 75),
+]
+CAR_COLORS = [(196, 48, 52), (48, 110, 205), (232, 232, 236), (36, 38, 44),
+              (240, 170, 40), (60, 160, 100), (140, 140, 150), (120, 60, 160)]
+
+# Неисправности. game — какая мини-игра запускается. part/price — игровая запчасть.
+FAULTS = {
+    "wheels": dict(name="Замена колёс", part="Комплект колёс", price=12000, fee=26000, xp=15, game="wheels",
+                   complaint="Колесо спустило, машину ведёт в сторону."),
+    "engine": dict(name="Восстановление двигателя", part="Набор для двигателя", price=40000, fee=85000, xp=30,
+                   game="engine", complaint="Двигатель троит и дымит. Помогите!"),
+    "suspension": dict(name="Ремонт подвески", part="Амортизаторы", price=25000, fee=52000, xp=22,
+                       game="suspension", complaint="Машину сильно качает и что-то стучит."),
+    "body": dict(name="Восстановление кузова", part="Кузовная панель", price=18000, fee=40000, xp=18,
+                 game="body", complaint="Меня зацепили на парковке — вмятины по кузову."),
+    "battery": dict(name="Замена аккумулятора", part="Аккумулятор", price=15000, fee=29000, xp=14,
+                    game="battery", complaint="Утром машина не завелась, свет еле горит."),
+    "paint": dict(name="Покраска автомобиля", part="Краска", price=10000, fee=32000, xp=20,
+                  game="paint", complaint="Краска облезла, хочу, чтобы выглядела как новая."),
+    "wash": dict(name="Мойка автомобиля", part="Автошампунь", price=2000, fee=9000, xp=8,
+                 game="wash", complaint="Машина вся в грязи, нужна мойка."),
+    "electronics": dict(name="Диагностика электроники", part="Блок управления", price=20000, fee=46000, xp=24,
+                        game="electronics", complaint="На панели горят все лампочки сразу."),
+    "restore": dict(name="Восстановление ретро-авто", part="Реставрационный набор", price=35000, fee=92000,
+                    xp=35, game="restore", complaint="Это старичок, надо вернуть ему былую красоту."),
+    "tuning": dict(name="Визуальный тюнинг", part="Обвес", price=22000, fee=56000, xp=20, game="tuning",
+                   complaint="Хочу, чтобы машина выглядела круче!"),
+}
+
+# Улучшения: ключ -> (название, описание, цены по уровням, мин. уровень игрока)
+UPGRADES = {
+    "lift": ("Подъёмник", "+1 рабочее место с подъёмником", [45000, 80000], 1),
+    "scanner": ("Диагностический сканер", "Диагностика в 2 раза быстрее", [40000], 1),
+    "paint_booth": ("Покрасочная камера", "Открывает заказы на покраску", [90000], 2),
+    "car_wash": ("Автомойка", "Открывает заказы на мойку", [60000], 1),
+    "garage": ("Дополнительный гараж", "+2 рабочих места", [150000], 3),
+    "decor": ("Декорации", "Уют: растения, плакаты, неон (+репутация)", [20000, 35000, 50000], 1),
+    "tools": ("Новые инструменты", "Мини-игры проще, ремонт приносит больше", [30000, 60000], 2),
+    "speed": ("Ускорение обслуживания", "Сотрудники работают быстрее", [50000, 90000], 2),
+}
+
+NAMES = ["Данияр", "Алия", "Ерлан", "Мадина", "Тимур", "Аружан", "Руслан", "Самал", "Айдос", "Динара"]
+
+# Голосовые реплики: ключ -> (говорящий, текст). Ключ = имя файла в assets/voices/
+VOICE_LINES = {
+    "cust_hello": ("client", "Здравствуйте! У меня возникла проблема с автомобилем."),
+    "cust_price": ("client", "Сколько будет стоить ремонт?"),
+    "cust_thanks": ("client", "Отличная работа! Большое спасибо."),
+    "mech_diag": ("mechanic", "Диагностика завершена."),
+    "mech_parts": ("mechanic", "Необходимые детали найдены."),
+    "mech_ready": ("mechanic", "Автомобиль готов к выдаче."),
+    "ast_welcome": ("assistant", "Добро пожаловать в ваш автосервис!"),
+    "ast_new": ("assistant", "К вам приехал новый клиент."),
+    "ast_level": ("assistant", "Поздравляем! Вы достигли нового уровня."),
+    "ast_equip": ("assistant", "Теперь вам доступно новое оборудование."),
+}
+SPEAKERS = {"client": ("Клиент", C_ORANGE), "mechanic": ("Механик", C_BLUE), "assistant": ("Помощник", C_GREEN)}
+
+ACHIEVEMENTS = {
+    "first": ("Первый ремонт", "Выполните первый заказ", lambda g: g.orders_done >= 1),
+    "ten": ("Мастер на все руки", "Выполните 10 заказов", lambda g: g.orders_done >= 10),
+    "rich": ("Первый миллион", "Накопите 1 000 000 тг", lambda g: g.money >= 1_000_000),
+    "lvl5": ("Профессионал", "Достигните 5 уровня", lambda g: g.level >= 5),
+    "boss": ("Босс", "Наймите сотрудника", lambda g: len(g.employees) >= 1),
+    "vip": ("Для особых гостей", "Обслужите VIP-клиента", lambda g: g.stats.get("vip", 0) >= 1),
+    "rep50": ("Народное доверие", "Репутация 50+", lambda g: g.rep >= 50),
+    "rare": ("Коллекционер", "Отремонтируйте редкий автомобиль", lambda g: g.stats.get("rare", 0) >= 1),
+    "diag": ("Диагност", "Проведите 10 диагностик", lambda g: g.stats.get("diag", 0) >= 10),
+    "drive": ("Тест-драйв", "Проведите тест-драйв", lambda g: g.stats.get("drive", 0) >= 1),
+}
+
+RANKS = [(0, "Гараж на окраине"), (15, "Местная мастерская"), (30, "Надёжный сервис"),
+         (50, "Лучший в районе"), (70, "Автоцентр города"), (90, "Легенда автосервиса")]
+RIVALS = [("Турбо-Сервис", 40), ("Мастер-Авто", 28), ("У Палыча", 18), ("Гараж №7", 52), ("Пит-Стоп", 65)]
+
+
+# ----------------------------------------------------------------------------------------------
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ РИСОВАНИЯ
+# ----------------------------------------------------------------------------------------------
+_fonts = {}
+
+
+def font(size, bold=False):
+    k = (size, bold)
+    if k not in _fonts:
+        _fonts[k] = pygame.font.SysFont("segoeui,arial,dejavusans,liberationsans,notosans,ubuntu", size, bold=bold)
+    return _fonts[k]
+
+
+def draw_text(surf, s, pos, size=18, color=C_TEXT, bold=False, anchor="topleft", shadow=False):
+    f = font(size, bold)
+    img = f.render(str(s), True, color)
+    r = img.get_rect(**{anchor: pos})
+    if shadow:
+        surf.blit(f.render(str(s), True, (0, 0, 0)), r.move(1, 2))
+    surf.blit(img, r)
+    return r
+
+
+def wrap(s, size, width, bold=False):
+    f = font(size, bold)
+    lines, cur = [], ""
+    for w in str(s).split():
+        t = (cur + " " + w).strip()
+        if f.size(t)[0] <= width:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def rr(surf, color, rect, r=8, w=0):
+    pygame.draw.rect(surf, color, rect, w, border_radius=r)
+
+
+def blend(surf, color, rect, kind="ellipse", r=0):
+    """Рисует полупрозрачную фигуру (color с альфа-каналом)."""
+    rect = pygame.Rect(rect)
+    t = pygame.Surface(rect.size, pygame.SRCALPHA)
+    if kind == "ellipse":
+        pygame.draw.ellipse(t, color, t.get_rect())
+    else:
+        pygame.draw.rect(t, color, t.get_rect(), border_radius=r)
+    surf.blit(t, rect.topleft)
+
+
+def shadow(surf, x, y, w, h, a=90):
+    blend(surf, (0, 0, 0, a), (x - w / 2, y - h / 2, w, h))
+
+
+def gradient(surf, rect, c1, c2):
+    rect = pygame.Rect(rect)
+    for i in range(rect.h):
+        t = i / max(1, rect.h - 1)
+        pygame.draw.line(surf, tuple(int(lerp(c1[k], c2[k], t)) for k in range(3)),
+                         (rect.x, rect.y + i), (rect.right - 1, rect.y + i))
+
+
+def panel(surf, rect, title=None, color=C_PANEL, border=C_LINE, accent=C_ORANGE):
+    rect = pygame.Rect(rect)
+    shadow(surf, rect.centerx, rect.bottom, rect.w * 0.95, 22, 80)
+    rr(surf, color, rect, 14)
+    rr(surf, border, rect, 14, 2)
+    if title:
+        draw_text(surf, title, (rect.x + 22, rect.y + 14), 26, C_TEXT, True)
+        pygame.draw.line(surf, accent, (rect.x + 22, rect.y + 50), (rect.x + 22 + 70, rect.y + 50), 3)
+
+
+# ----------------------------------------------------------------------------------------------
+# ГРАФИКА АВТОМОБИЛЕЙ
+# ----------------------------------------------------------------------------------------------
+# (длина, высота кузова, высота кабины, радиус колеса, форма кабины)
+SHAPES = {
+    "Седан": (170, 36, 30, 16, (-.22, -.12, .10, .24)),
+    "Внедорожник": (180, 44, 36, 19, (-.30, -.26, .14, .22)),
+    "Спорт": (172, 28, 24, 15, (-.14, -.02, .06, .26)),
+    "Электро": (172, 34, 30, 16, (-.26, -.10, .08, .24)),
+    "Ретро": (158, 38, 34, 17, (-.20, -.15, .10, .18)),
+    "Премиум": (192, 36, 30, 17, (-.26, -.14, .12, .28)),
+}
+_car_cache = {}
+
+
+def render_car(cls, color, remaining=(), hood=0.0, tick=0, spoiler=False, rim=0):
+    """Рисует автомобиль в профиле (с объёмом: тени, блики, арки). Возвращает Surface 300x170."""
+    key = (cls, color, tuple(remaining), round(hood, 1), tick, spoiler, rim)
+    if key in _car_cache:
+        return _car_cache[key]
+    if len(_car_cache) > 400:
+        _car_cache.clear()
+    S = pygame.Surface((300, 170), pygame.SRCALPHA)
+    L, bh, ch, r, cab = SHAPES[cls]
+    cx, gy = 150, 138
+    shadow(S, cx, gy - 1, L + 20, 20, 110)
+    bot = gy - r * 0.55
+    top = bot - bh
+    dark, light = shade(color, .6), shade(color, 1.3)
+    rb, rt, ft, fb = [cx + L * k for k in cab]
+    # кабина и стёкла
+    pygame.draw.polygon(S, color, [(rb, top + 2), (rt, top - ch), (ft, top - ch), (fb, top + 2)])
+    pygame.draw.polygon(S, (130, 182, 220), [(rb + 7, top - 2), (rt + 3, top - ch + 5), (ft - 3, top - ch + 5), (fb - 8, top - 2)])
+    pygame.draw.polygon(S, (205, 232, 250), [(rt + 3, top - ch + 5), (rt + 13, top - ch + 5), (rb + 20, top - 2), (rb + 7, top - 2)])
+    mid = (rt + ft) / 2
+    pygame.draw.line(S, color, (mid, top - ch + 4), (mid, top - 1), 4)
+    # кузов
+    rr(S, color, (cx - L / 2, top, L, bh), 16 if cls == "Ретро" else 10)
+    rr(S, dark, (cx - L / 2 + 6, bot - 7, L - 12, 7), 3)
+    pygame.draw.line(S, light, (cx - L / 2 + 10, top + 4), (cx + L / 2 - 10, top + 4), 2)
+    pygame.draw.line(S, dark, (mid - 4, top + 6), (mid - 4, bot - 8), 2)
+    pygame.draw.line(S, shade(color, .8), (mid + 26, top + 6), (mid + 26, bot - 8), 2)
+    pygame.draw.rect(S, light, (mid - 14, top + 10, 12, 3), border_radius=2)
+    if cls == "Премиум":
+        pygame.draw.line(S, (220, 220, 230), (cx - L / 2 + 8, top + bh * .55), (cx + L / 2 - 8, top + bh * .55), 2)
+    if cls == "Электро":
+        pygame.draw.line(S, (120, 220, 255), (cx + L / 2 - 4, top + 8), (cx + L / 2 - 4, top + 18), 3)
+    # фары
+    lights_on = "battery" not in remaining
+    pygame.draw.rect(S, (255, 240, 170) if lights_on else (110, 105, 80), (cx + L / 2 - 9, top + 8, 9, 8), border_radius=3)
+    pygame.draw.rect(S, (200, 40, 40), (cx - L / 2, top + 8, 7, 8), border_radius=2)
+    if spoiler:
+        pygame.draw.rect(S, dark, (cx - L / 2 + 6, top - 12, 5, 12))
+        pygame.draw.rect(S, light, (cx - L / 2 - 6, top - 16, 30, 5), border_radius=2)
+    # капот (открывается по углу)
+    if hood > 0.05:
+        hx, hl = cx + L * 0.20, L * 0.30
+        pygame.draw.rect(S, (30, 30, 34), (hx, top - 2, hl, 6))
+        pygame.draw.rect(S, (110, 112, 120), (hx + 6, top - 10, 22, 9), border_radius=3)
+        a = math.radians(58 * hood)
+        ex, ey = hx + hl * math.cos(a), top - 2 - hl * math.sin(a)
+        pygame.draw.polygon(S, color, [(hx, top - 2), (ex, ey), (ex + 2, ey + 7), (hx + 2, top + 5)])
+        pygame.draw.line(S, light, (hx, top - 2), (ex, ey), 2)
+        if "engine" in remaining and hood > 0.5:     # дым над двигателем
+            for k in range(5):
+                p = ((tick * 0.9 + k * 0.2) % 1.0)
+                blend(S, (90, 90, 95, int(150 * (1 - p))), (hx + 4 + k * 4 - p * 6, top - 12 - p * 55, 14 + p * 22, 14 + p * 22))
+    # неисправности (видимые)
+    if "body" in remaining:
+        for dx, dy in ((-34, 12), (24, 18)):
+            blend(S, (0, 0, 0, 90), (cx + dx, top + dy, 26, 12))
+            pygame.draw.arc(S, light, (cx + dx, top + dy - 2, 26, 12), 0.2, 2.9, 2)
+        pygame.draw.line(S, (40, 40, 40), (cx + 50, top + 8), (cx + 70, top + 22), 2)
+    if "paint" in remaining:
+        for dx, dy, w in ((-52, 6, 30), (-4, 16, 22), (40, 8, 26)):
+            pygame.draw.ellipse(S, (165, 168, 175), (cx + dx, top + dy, w, 10))
+            pygame.draw.ellipse(S, (150, 85, 45), (cx + dx + 6, top + dy + 3, w // 2, 5))
+    if "restore" in remaining:
+        for dx, dy, w in ((-60, 14, 26), (-10, 6, 20), (36, 20, 30)):
+            pygame.draw.ellipse(S, (146, 76, 38), (cx + dx, top + dy, w, 12))
+            pygame.draw.ellipse(S, (100, 52, 28), (cx + dx + 5, top + dy + 3, w // 2, 6))
+    if "wash" in remaining:
+        for dx, dy, w in ((-60, 8, 40), (-8, 18, 50), (40, 6, 36), (-30, -18, 30)):
+            blend(S, (92, 66, 40, 170), (cx + dx, top + dy, w, 14))
+    # колёса
+    for i, wx in enumerate((cx - L * 0.30, cx + L * 0.30)):
+        pygame.draw.circle(S, (16, 17, 20), (wx, gy - r), r + 5)
+        flat = "wheels" in remaining and i == 0
+        rad = r * 0.8 if flat else r
+        cyw = gy - rad
+        pygame.draw.circle(S, (24, 24, 27), (wx, cyw), rad)
+        rim_col = (190, 194, 204) if rim == 0 else (255, 190, 60)
+        pygame.draw.circle(S, rim_col, (wx, cyw), rad * 0.55)
+        for k in range(5):
+            ang = k * 1.2566 + (0.4 if rim else 0)
+            pygame.draw.line(S, shade(rim_col, .6), (wx, cyw), (wx + math.cos(ang) * rad * .5, cyw + math.sin(ang) * rad * .5), 2)
+        pygame.draw.circle(S, (70, 74, 82), (wx, cyw), 3)
+    if "electronics" in remaining and tick % 2 == 0:
+        pygame.draw.polygon(S, C_GOLD, [(cx, top - ch - 30), (cx - 12, top - ch - 8), (cx + 12, top - ch - 8)])
+        draw_text(S, "!", (cx, top - ch - 17), 15, (30, 30, 30), True, "center")
+    if "suspension" in remaining:
+        R = pygame.transform.rotate(S, 3)
+        S2 = pygame.Surface((300, 170), pygame.SRCALPHA)
+        S2.blit(R, R.get_rect(center=(150, 138)))
+        S = S2
+    _car_cache[key] = S
+    return S
+
+
+def draw_person(surf, x, y, body, skin, hair, t, moving, face=1, helmet=None, tool=False, s=1.0, sit=False):
+    """Простой человечек с анимацией шага. (x, y) — точка под ногами."""
+    sw = math.sin(t * 11) * 5 * s if moving else 0
+    shadow(surf, x, y, 26 * s, 8 * s, 90)
+    pygame.draw.rect(surf, (36, 42, 66), (x - 8 * s, y - 20 * s + max(0, sw) * .4, 7 * s, 18 * s), border_radius=3)
+    pygame.draw.rect(surf, (36, 42, 66), (x + 1 * s, y - 20 * s + max(0, -sw) * .4, 7 * s, 18 * s), border_radius=3)
+    pygame.draw.rect(surf, (20, 20, 24), (x - 9 * s, y - 3 * s, 9 * s, 4 * s), border_radius=2)
+    pygame.draw.rect(surf, (20, 20, 24), (x + 0 * s, y - 3 * s, 9 * s, 4 * s), border_radius=2)
+    rr(surf, body, (x - 11 * s, y - 46 * s, 22 * s, 29 * s), int(6 * s))
+    rr(surf, shade(body, 1.25), (x - 11 * s, y - 46 * s, 22 * s, 8 * s), int(5 * s))
+    ax = 13 * s
+    pygame.draw.line(surf, shade(body, .85), (x - ax, y - 42 * s), (x - ax - 2 * s, y - 28 * s + sw), int(5 * s))
+    pygame.draw.line(surf, shade(body, .85), (x + ax, y - 42 * s), (x + ax + 2 * s + (6 * s if tool else 0), y - 28 * s - sw - (4 * s if tool else 0)), int(5 * s))
+    if tool:
+        pygame.draw.line(surf, (190, 195, 205), (x + ax + 8 * s, y - 34 * s), (x + ax + 16 * s, y - 46 * s + sw), int(3 * s))
+    pygame.draw.circle(surf, skin, (x, y - 55 * s), 9 * s)
+    pygame.draw.circle(surf, (30, 30, 30), (x + 3 * s * face, y - 56 * s), max(1, int(1.5 * s)))
+    pygame.draw.circle(surf, (30, 30, 30), (x - 3 * s * face + 2 * s * face, y - 56 * s), max(1, int(1.5 * s)))
+    if helmet:
+        pygame.draw.arc(surf, helmet, (x - 10 * s, y - 66 * s, 20 * s, 18 * s), 0, math.pi, int(5 * s))
+        pygame.draw.rect(surf, helmet, (x - 10 * s, y - 59 * s, 20 * s, 3 * s))
+    else:
+        pygame.draw.arc(surf, hair, (x - 9 * s, y - 65 * s, 18 * s, 16 * s), 0.1, 3.05, int(5 * s))
+
+
+# ----------------------------------------------------------------------------------------------
+# AUDIO MANAGER — звуки, музыка, озвучка, субтитры
+# ----------------------------------------------------------------------------------------------
+RATE = 22050
+
+
+def synth(freq, dur, wave="sine", vol=0.5, decay=4.0, noise=0.0, sweep=0.0):
+    """Простой синтезатор: возвращает array('h') с 16-битными отсчётами."""
+    n = int(RATE * dur)
+    out = array.array("h", bytes(2 * n))
+    ph, tp = 0.0, 2 * math.pi
+    for i in range(n):
+        p = i / n
+        ph += tp * (freq + sweep * p) / RATE
+        if wave == "sine":
+            s = math.sin(ph)
+        elif wave == "square":
+            s = 1.0 if math.sin(ph) > 0 else -1.0
+        elif wave == "saw":
+            s = 2 * ((ph / tp) % 1.0) - 1
+        else:
+            s = 0.0
+        if noise:
+            s = s * (1 - noise) + random.uniform(-1, 1) * noise
+        out[i] = int(32767 * vol * math.exp(-decay * p) * min(1.0, i / 110) * s)
+    return out
+
+
+class AudioManager:
+    """Отвечает за все звуки: pygame.mixer + озвучка. Громкости музыки/эффектов/голосов раздельные."""
+
+    def __init__(self, settings):
+        self.vol = {"music": settings.get("music", 0.5), "sfx": settings.get("sfx", 0.7),
+                    "voice": settings.get("voice", 0.9)}
+        self.subs_on = settings.get("subs", True)
+        self.ok = True
+        self.sounds, self.loops, self.voice_files = {}, {}, {}
+        self.music_ch, self.music_snd = None, None
+        try:
+            pygame.mixer.init(RATE, -16, 1, 512)
+            pygame.mixer.set_num_channels(16)
+            self._build_sfx()
+            threading.Thread(target=self._build_music, daemon=True).start()   # музыка генерируется в фоне
+            self._load_voice_files()
+        except Exception as e:
+            print("Звук отключён:", e)
+            self.ok = False
+        self.subs, self.sub_free = [], 0.0
+        self.vq = queue.Queue()
+        threading.Thread(target=self._voice_worker, daemon=True).start()
+
+    # --- звуковые эффекты ---
+    def _mk(self, arr):
+        init = pygame.mixer.get_init()
+        if init and init[2] == 2:                         # если микшер стерео — дублируем канал
+            arr = array.array("h", [v for v in arr for _ in (0, 1)])
+        return pygame.mixer.Sound(buffer=arr.tobytes())
+
+    def _build_sfx(self):
+        sq = lambda f, d, v=.25, dec=4: synth(f, d, "square", v, dec)
+        noise = lambda d, v=.3, dec=6: synth(0, d, "noise", v, dec, noise=1.0)
+        s = {}
+        s["click"] = sq(900, .05, .22, 6)
+        s["coin"] = sq(1250, .07, .25, 3) + sq(1850, .25, .25, 5)
+        s["register"] = noise(.07, .4) + synth(2300, .5, "sine", .35, 4)
+        s["tool"] = noise(.04, .35) + synth(320, .03, "square", .2, 3) + noise(.04, .35) + synth(380, .03, "square", .2, 3) + noise(.06, .3)
+        s["door"] = synth(130, .45, "saw", .35, 3, sweep=-70)
+        s["step"] = noise(.05, .12, 8)
+        s["success"] = sq(523, .1) + sq(659, .1) + sq(784, .1) + sq(1047, .3, .25, 3)
+        s["error"] = synth(150, .35, "saw", .35, 3)
+        s["levelup"] = sq(523, .12) + sq(659, .12) + sq(784, .12) + sq(1047, .12) + sq(1319, .4, .25, 3)
+        s["beep"] = synth(1500, .09, "sine", .3, 3)
+        s["engine"] = synth(60, 1.0, "saw", .2, 0.0, noise=.15)         # 60 Гц * 1 с = целое число периодов -> без щелчка
+        for k, v in s.items():
+            self.sounds[k] = self._mk(v)
+
+    def _build_music(self):
+        """Генерация фоновой музыки: бас + арпеджио по сетке Am-F-C-G (петля ~19 секунд)."""
+        try:
+            chords = [(110.0, [220.0, 261.6, 329.6]), (87.3, [174.6, 220.0, 261.6]),
+                      (130.8, [261.6, 329.6, 392.0]), (98.0, [196.0, 246.9, 293.7])]
+            step = 0.3
+            n_steps = 8 * 8
+            total = int(RATE * step * n_steps)
+            out = array.array("h", bytes(2 * total))
+            per = int(RATE * step)
+            ph1 = ph2 = 0.0
+            tp = 2 * math.pi
+            for st in range(n_steps):
+                bass, arp = chords[(st // 8) % 4]
+                note = arp[[0, 1, 2, 1, 0, 2, 1, 2][st % 8]] * (2 if st % 16 >= 8 else 1)
+                for i in range(per):
+                    p = i / per
+                    ph1 += tp * bass / RATE
+                    ph2 += tp * note / RATE
+                    e = math.exp(-3.5 * p)
+                    v = 0.22 * math.sin(ph1) * (0.6 + 0.4 * (1 - p)) + 0.13 * e * (1.0 if math.sin(ph2) > 0 else -1.0) * 0.6
+                    out[st * per + i] = int(32767 * v)
+            snd = self._mk(out)
+            self.music_snd = snd
+            snd.set_volume(self.vol["music"] * 0.6)
+            self.music_ch = snd.play(-1)
+        except Exception as e:
+            print("Музыка недоступна:", e)
+
+    def _load_voice_files(self):
+        for key in VOICE_LINES:
+            for ext in (".ogg", ".wav", ".mp3"):
+                p = os.path.join(VOICE_DIR, key + ext)
+                if os.path.exists(p):
+                    try:
+                        self.voice_files[key] = pygame.mixer.Sound(p)
+                    except Exception:
+                        pass
+                    break
+
+    def play(self, name, v=1.0):
+        if self.ok and name in self.sounds:
+            snd = self.sounds[name]
+            snd.set_volume(clamp(v * self.vol["sfx"], 0, 1))
+            snd.play()
+
+    def loop(self, name, on):
+        """Включает/выключает зацикленный звук (например, двигатель)."""
+        if not self.ok:
+            return
+        ch = self.loops.get(name)
+        if on and (ch is None or not ch.get_busy()):
+            snd = self.sounds[name]
+            snd.set_volume(self.vol["sfx"] * 0.5)
+            self.loops[name] = snd.play(-1)
+        elif not on and ch is not None:
+            ch.stop()
+            self.loops[name] = None
+
+    def apply_volumes(self):
+        if self.ok and self.music_snd:
+            self.music_snd.set_volume(self.vol["music"] * 0.6)
+
+    # --- озвучка и субтитры ---
+    def say(self, speaker, text, key=None):
+        """Показывает субтитр и ставит реплику в очередь. Озвучка идёт в отдельном потоке —
+        игровой процесс не останавливается."""
+        now = time.time()
+        dur = max(2.4, len(text) * 0.07)
+        start = max(now, self.sub_free)
+        self.sub_free = start + dur
+        if self.subs_on:
+            self.subs.append({"who": speaker, "text": text, "start": start, "end": start + dur})
+        if self.vq.qsize() < 4:
+            self.vq.put((speaker, text, key))
+
+    def current_subs(self):
+        now = time.time()
+        self.subs = [s for s in self.subs if s["end"] > now]
+        return [s for s in self.subs if s["start"] <= now][:2]
+
+    def _voice_worker(self):
+        engine, ru = None, []
+        if pyttsx3:
+            try:
+                engine = pyttsx3.init()                    # engine создаётся в том же потоке, где используется
+                voices = engine.getProperty("voices")
+                marks = ("ru", "russian", "irina", "pavel", "elena", "ирина", "павел", "елена")
+                ru = [v for v in voices if any(m in (str(v.id) + str(v.name) + str(getattr(v, "languages", ""))).lower() for m in marks)] or voices
+            except Exception as e:
+                print("pyttsx3 недоступен:", e)
+                engine = None
+        idx = {"assistant": 0, "client": 1, "mechanic": 2}
+        rate = {"assistant": 185, "client": 175, "mechanic": 155}
+        while True:
+            speaker, text, key = self.vq.get()
+            if self.vol["voice"] <= 0.01:
+                continue
+            snd = self.voice_files.get(key)
+            if snd and self.ok:                           # готовый файл (edge-tts) — имеет приоритет
+                snd.set_volume(self.vol["voice"])
+                ch = snd.play()
+                while ch and ch.get_busy():
+                    time.sleep(0.05)
+                continue
+            if engine and ru:
+                try:
+                    engine.setProperty("voice", ru[idx[speaker] % len(ru)].id)
+                    engine.setProperty("rate", rate[speaker])
+                    engine.setProperty("volume", self.vol["voice"])
+                    engine.say(text)
+                    engine.runAndWait()
+                    continue
+                except Exception:
+                    pass
+            time.sleep(len(text) * 0.06)                 # нет озвучки — просто ждём время субтитра
+
+
+# ----------------------------------------------------------------------------------------------
+# SAVE MANAGER
+# ----------------------------------------------------------------------------------------------
+class SaveManager:
+    """Сохранение и загрузка игры в JSON."""
+    def __init__(self):
+        self.path = os.path.join(SAVE_DIR, "save.json")
+        self.settings_path = os.path.join(SAVE_DIR, "settings.json")
+
+    def exists(self):
+        return os.path.exists(self.path)
+
+    def save(self, data):
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception as e:
+            print("Ошибка сохранения:", e)
+            return False
+
+    def load(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def load_settings(self):
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def save_settings(self, s):
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(s, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------------------------
+# ИГРОВЫЕ ОБЪЕКТЫ
+# ----------------------------------------------------------------------------------------------
+class Player:
+    """Игрок-механик: перемещение WASD, бег на Shift, анимация шагов."""
+    def __init__(self):
+        self.x, self.y = 560.0, 620.0
+        self.face, self.moving, self.t, self.step_t = 1, False, 0.0, 0.0
+        self.working = False
+
+    def update(self, dt, audio, locked=False):
+        k = pygame.key.get_pressed()
+        dx = (k[pygame.K_d] or k[pygame.K_RIGHT]) - (k[pygame.K_a] or k[pygame.K_LEFT])
+        dy = (k[pygame.K_s] or k[pygame.K_DOWN]) - (k[pygame.K_w] or k[pygame.K_UP])
+        if locked:
+            dx = dy = 0
+        run = pygame.key.get_mods() & pygame.KMOD_SHIFT
+        sp = 285 if run else 170
+        self.moving = bool(dx or dy)
+        self.t += dt
+        if self.moving:
+            n = math.hypot(dx, dy)
+            nx, ny = self.x + dx / n * sp * dt, self.y + dy / n * sp * dt
+            feet = pygame.Rect(0, 0, 20, 10)
+            feet.center = (nx, self.y)
+            if not feet.colliderect(DESK):
+                self.x = nx
+            feet.center = (self.x, ny)
+            if not feet.colliderect(DESK):
+                self.y = ny
+            self.x, self.y = clamp(self.x, 24, W - 24), clamp(self.y, HUD_H + 80, H - 8)
+            if dx:
+                self.face = 1 if dx > 0 else -1
+            self.step_t -= dt
+            if self.step_t <= 0:
+                audio.play("step", 0.5)
+                self.step_t = 0.2 if run else 0.34
+
+    def draw(self, surf):
+        draw_person(surf, self.x, self.y, C_ORANGE, (232, 190, 150), (60, 40, 30), self.t, self.moving,
+                    self.face, helmet=(250, 250, 250), tool=self.working, s=1.25)
+
+
+class Car:
+    """Автомобиль клиента: модель, цвет, список неисправностей, движение и анимации."""
+    def __init__(self, model, cls, color, faults, rare=False):
+        self.model, self.cls, self.color, self.rare = model, cls, color, rare
+        self.faults, self.fixed, self.qualities = list(faults), [], []
+        self.diagnosed = False
+        self.x, self.y = float(GATE_X), float(LANE_Y)
+        self.path, self.state, self.bay = [], "arriving", None
+        self.hood, self.hood_t, self.lift = 0.0, 0.0, 0.0
+        self.dir, self.worker, self.customer = 1, None, None
+        self.spoiler, self.rim = False, 0
+
+    @property
+    def remaining(self):
+        return [f for f in self.faults if f not in self.fixed]
+
+    @property
+    def moving(self):
+        return bool(self.path)
+
+    def update(self, dt):
+        if self.path:
+            tx, ty = self.path[0]
+            dx, dy = tx - self.x, ty - self.y
+            d = math.hypot(dx, dy)
+            sp = 300 if abs(dx) > abs(dy) else 150
+            if abs(dx) > 1:
+                self.dir = 1 if dx > 0 else -1
+            if d <= sp * dt:
+                self.x, self.y = tx, ty
+                self.path.pop(0)
+                if not self.path and self.state == "arriving":
+                    self.state = "parked"
+            else:
+                self.x += dx / d * sp * dt
+                self.y += dy / d * sp * dt
+        self.hood += clamp(self.hood_t - self.hood, -dt * 1.8, dt * 1.8)
+
+    def draw(self, surf, t, lift_bay=False):
+        want = 1.0 if (lift_bay and self.state == "parked" and (self.hood_t > 0 or self.worker)) else 0.0
+        self.lift += clamp(want - self.lift, -0.03, 0.03)
+        spr = render_car(self.cls, self.color, self.remaining, self.hood, int(t * 3), self.spoiler, self.rim)
+        if self.dir < 0:
+            spr = pygame.transform.flip(spr, True, False)
+        lo = self.lift * 16
+        if self.rare:   # лёгкое золотое свечение редких авто
+            blend(surf, (255, 210, 80, 45 + int(25 * math.sin(t * 3))), (self.x - 110, self.y - 80, 220, 90))
+        surf.blit(spr, (self.x - 150, self.y - 138 - lo))
+
+
+class Customer:
+    """Клиент: заходит, ждёт в очереди, отдаёт машину, ждёт на диване, платит и уходит."""
+    def __init__(self, vip=False, urgent=False):
+        self.x, self.y = float(DOOR[0]), float(DOOR[1])
+        self.target = (DOOR[0], DOOR[1] - 40)
+        self.state, self.moving, self.face, self.t = "enter", True, 1, random.random() * 5
+        self.vip, self.urgent = vip, urgent
+        self.max_p = 38 if urgent else (55 if vip else 75)
+        self.patience = self.max_p
+        self.body = random.choice([(90, 140, 200), (200, 90, 110), (110, 180, 120), (180, 150, 80), (150, 110, 190)])
+        if vip:
+            self.body = (30, 30, 36)
+        self.skin = random.choice([(240, 200, 165), (222, 175, 135), (190, 140, 105)])
+        self.hair = random.choice([(30, 25, 22), (90, 60, 35), (170, 140, 80), (60, 60, 64)])
+        self.car, self.dead, self.sofa, self.deadline = None, False, None, None
+        self.mood = 1.0
+
+    def update(self, g, dt):
+        self.t += dt
+        dx, dy = self.target[0] - self.x, self.target[1] - self.y
+        d = math.hypot(dx, dy)
+        self.moving = d > 3
+        if self.moving:
+            step = min(80 * dt, d)
+            self.x += dx / d * step
+            self.y += dy / d * step
+            if abs(dx) > 2:
+                self.face = 1 if dx > 0 else -1
+        if self.state == "enter" and not self.moving:
+            self.state = "wait"
+        elif self.state == "wait":
+            self.patience -= dt
+            if self.patience <= 0:                         # клиент ушёл недовольный
+                self.state, self.target = "leave", (DOOR[0], DOOR[1] + 30)
+                g.add_rep(-3)
+                g.satisf = clamp(g.satisf - 8, 0, 100)
+                g.notify("Клиент не дождался и ушёл", C_RED)
+                g.daily["lost"] += 1
+        elif self.state == "accepted" and not self.moving:
+            self.state = "sofa"
+        elif self.state == "leave" and not self.moving:
+            self.dead = True
+
+    def draw(self, surf, t):
+        draw_person(surf, self.x, self.y, self.body, self.skin, self.hair, self.t, self.moving, self.face, s=1.15)
+        if self.state == "wait":
+            w = 46
+            rr(surf, (20, 22, 26), (self.x - w / 2, self.y - 88, w, 7), 3)
+            f = self.patience / self.max_p
+            rr(surf, C_GREEN if f > .5 else (C_GOLD if f > .25 else C_RED), (self.x - w / 2 + 1, self.y - 87, (w - 2) * f, 5), 2)
+        if self.vip:
+            draw_text(surf, "VIP", (self.x, self.y - 100), 14, C_GOLD, True, "center", True)
+        elif self.urgent:
+            draw_text(surf, "СРОЧНО", (self.x, self.y - 100), 13, C_RED, True, "center", True)
+
+
+class Employee:
+    """Сотрудник с простым ИИ: принимает клиентов, ремонтирует, выдаёт автомобили."""
+    def __init__(self, name, skill, salary, idx=0):
+        self.name, self.skill, self.salary = name, skill, salary
+        self.x, self.y = float(EMP_HOME[idx % 4][0]), float(EMP_HOME[idx % 4][1])
+        self.home = EMP_HOME[idx % 4]
+        self.job, self.target, self.work_t, self.work_max = None, None, 0.0, 1.0
+        self.t, self.moving, self.face, self.think = random.random() * 3, False, 1, 0.0
+        self.color = random.choice([(70, 160, 255), (90, 200, 140), (210, 90, 190), (240, 200, 70)])
+
+    def to_dict(self):
+        return {"name": self.name, "skill": self.skill, "salary": self.salary}
+
+    def release(self):
+        if self.job and self.job[0] == "repair" and self.job[1].worker is self:
+            self.job[1].worker = None
+        self.job, self.target, self.work_t = None, None, 0.0
+
+    def update(self, g, dt):
+        self.t += dt
+        self.think -= dt
+        if self.job is None and self.think <= 0:
+            self.think = 0.6
+            self.choose(g)
+        tgt = self.target or self.home
+        dx, dy = tgt[0] - self.x, tgt[1] - self.y
+        d = math.hypot(dx, dy)
+        self.moving = d > 4
+        if self.moving:
+            sp = 125
+            self.x += dx / d * min(sp * dt, d)
+            self.y += dy / d * min(sp * dt, d)
+            if abs(dx) > 2:
+                self.face = 1 if dx > 0 else -1
+        if not self.job:
+            return
+        kind, obj = self.job[0], self.job[1]
+        if kind == "accept":
+            if obj.state != "wait" or obj.dead:
+                return self.release()
+            if not self.moving:
+                g.accept_customer(obj)
+                self.release()
+        elif kind == "handover":
+            if obj not in g.cars:
+                return self.release()
+            if not self.moving:
+                g.handover(obj, by="employee")
+                self.release()
+        elif kind == "repair":
+            if obj not in g.cars or not obj.remaining:
+                return self.release()
+            if not self.moving:
+                if self.work_t <= 0:
+                    self.work_max = max(5.0, 16.0 / (0.6 + self.skill * 0.4) / (1 + 0.3 * g.upg.get("speed", 0)))
+                    self.work_t = self.work_max
+                    obj.hood_t = 1.0
+                self.work_t -= dt
+                if int(self.work_t * 4) % 6 == 0 and random.random() < 0.05:
+                    g.audio.play("tool", 0.35)
+                if self.work_t <= 0:
+                    f = obj.remaining[0]
+                    cost = FAULTS[f]["price"] * g.discount
+                    if g.money >= cost:
+                        g.money -= cost
+                        g.daily["expenses"] += cost
+                        g.complete_repair(obj, f, clamp(0.55 + self.skill * 0.12 + random.uniform(-.05, .08), 0, 1), by="employee")
+                    else:
+                        g.notify(f"{self.name}: не хватает денег на «{FAULTS[f]['part']}»", C_RED)
+                    obj.hood_t = 0.0 if not obj.remaining else 1.0
+                    self.release()
+
+    def choose(self, g):
+        free_cust = [c for c in g.customers if c.state == "wait" and not any(e.job and e.job[1] is c for e in g.employees)]
+        if free_cust and g.garage.free_bay() is not None:
+            c = free_cust[0]
+            self.job, self.target = ("accept", c), (c.x, c.y - 70)
+            return
+        for car in g.cars:
+            if car.state == "parked" and not car.remaining and not car.moving and not any(e.job and e.job[1] is car for e in g.employees):
+                self.job, self.target = ("handover", car), (car.x + 20, car.y + 50)
+                return
+        for car in g.cars:
+            if car.state == "parked" and car.remaining and not car.worker and not car.moving:
+                car.worker = self
+                self.job, self.target, self.work_t = ("repair", car), (car.x - 60, car.y + 52), 0.0
+                car.diagnosed = True
+                return
+
+    def draw(self, surf):
+        working = self.job and self.job[0] == "repair" and not self.moving
+        draw_person(surf, self.x, self.y, self.color, (232, 190, 150), (50, 40, 35), self.t, self.moving, self.face,
+                    helmet=(255, 214, 60), tool=bool(working), s=1.15)
+        draw_text(surf, self.name, (self.x, self.y - 82), 12, C_TEXT, False, "center", True)
+        if working:
+            f = 1 - self.work_t / self.work_max
+            rr(surf, (20, 22, 26), (self.x - 24, self.y - 96, 48, 6), 3)
+            rr(surf, C_BLUE, (self.x - 23, self.y - 95, 46 * f, 4), 2)
+
+
+class Bay:
+    def __init__(self, i):
+        self.i = i
+        self.pos = BAY_POS[i]
+        self.car = None
+        self.rect = pygame.Rect(0, 0, *BAY_SIZE)
+        self.rect.center = self.pos
+
+    @property
+    def ground(self):
+        return (self.pos[0], self.pos[1] + 45)
+
+    @property
+    def stand(self):
+        return (self.pos[0], self.pos[1] + 100)
+
+
+class Garage:
+    """Автосервис: рабочие места, оборудование, фон (с учётом купленных улучшений), день/ночь и свет."""
+    def __init__(self):
+        self.bays = [Bay(i) for i in range(6)]
+        self.bg = None
+        self.glow = self._make_glow(170)
+
+    @staticmethod
+    def _make_glow(r):
+        g = pygame.Surface((r * 2, r * 2), pygame.SRCALPHA)
+        for rad in range(r, 0, -3):
+            a = int(255 * (1 - rad / r) ** 1.1)
+            pygame.draw.circle(g, (0, 0, 0, a), (r, r), rad)
+        return g
+
+    def unlocked(self, i, upg):
+        return i < 2 or (i in (2, 3) and upg.get("lift", 0) >= i - 1) or (i >= 4 and upg.get("garage", 0) >= 1)
+
+    def free_bay(self, upg=None):
+        upg = upg if upg is not None else self._upg
+        for b in self.bays:
+            if b.car is None and self.unlocked(b.i, upg):
+                return b
+        return None
+
+    _upg = {}
+
+    def build(self, upg):
+        """Статичный фон создаётся один раз и пересоздаётся при покупке улучшений."""
+        self._upg = upg
+        S = pygame.Surface((W, H))
+        for y in range(HUD_H, H):                         # пол с градиентом
+            c = 66 - int((y - HUD_H) / (H - HUD_H) * 18)
+            pygame.draw.line(S, (c, c + 3, c + 8), (0, y), (W, y))
+        for x in range(0, W, 80):
+            pygame.draw.line(S, (74, 79, 88), (x, HUD_H + 70), (x, H), 1)
+        for y in range(HUD_H + 70, H, 60):
+            pygame.draw.line(S, (74, 79, 88), (0, y), (W, y), 1)
+        # стена
+        gradient(S, (0, HUD_H, W, 74), (92, 99, 112), (66, 72, 84))
+        for x in range(0, W, 64):
+            pygame.draw.line(S, (60, 66, 78), (x, HUD_H), (x, HUD_H + 74), 2)
+        pygame.draw.rect(S, (40, 44, 52), (0, HUD_H + 70, W, 8))
+        pygame.draw.rect(S, C_ORANGE, (0, HUD_H + 74, W, 3))
+        # полки с коробками
+        for sx in (560, 760, 960):
+            pygame.draw.rect(S, (50, 54, 62), (sx, HUD_H + 22, 150, 6))
+            for k in range(5):
+                pygame.draw.rect(S, random.choice([(200, 120, 50), (70, 120, 200), (170, 170, 175)]), (sx + 6 + k * 28, HUD_H + 6, 22, 16), border_radius=2)
+        # рабочие места
+        for b in self.bays:
+            r = b.rect
+            ok = self.unlocked(b.i, upg)
+            rr(S, (54, 58, 66) if ok else (36, 38, 44), r, 6)
+            col = C_GOLD if ok else (80, 82, 90)
+            for k in range(0, r.w, 24):
+                pygame.draw.line(S, col, (r.x + k, r.y), (min(r.right, r.x + k + 12), r.y), 3)
+                pygame.draw.line(S, col, (r.x + k, r.bottom), (min(r.right, r.x + k + 12), r.bottom), 3)
+            draw_text(S, f"Место {b.i + 1}", (r.x + 8, r.y + 6), 14, C_DIM if ok else (90, 92, 100), True)
+            if not ok:
+                req = "Подъёмник" if b.i < 4 else "Доп. гараж"
+                draw_text(S, "ЗАБЛОКИРОВАНО", r.center, 16, (100, 104, 112), True, "center")
+                draw_text(S, f"нужно: {req}", (r.centerx, r.centery + 22), 13, (100, 104, 112), False, "center")
+            elif b.i in (2, 3):                            # подъёмник
+                for dx in (-110, 110):
+                    pygame.draw.rect(S, (95, 100, 112), (r.centerx + dx - 6, r.y + 20, 12, 112), border_radius=3)
+                    pygame.draw.rect(S, C_ORANGE, (r.centerx + dx - 8, r.y + 14, 16, 10), border_radius=3)
+                pygame.draw.rect(S, (110, 116, 128), (r.x + 20, r.bottom - 14, r.w - 40, 8), border_radius=3)
+        # ресепшен
+        rr(S, (92, 62, 40), DESK, 6)
+        rr(S, (130, 90, 58), (DESK.x, DESK.y - 8, DESK.w, 14), 5)
+        rr(S, (40, 44, 52), (DESK.x + 20, DESK.y - 28, 40, 24), 3)
+        pygame.draw.rect(S, C_BLUE, (DESK.x + 24, DESK.y - 25, 32, 14))
+        draw_text(S, "Ресепшен", (DESK.centerx, DESK.centery + 6), 14, (230, 210, 180), True, "center")
+        # диван
+        rr(S, (74, 60, 120), (40, 462, 160, 34), 10)
+        rr(S, (92, 76, 146), (40, 442, 160, 28), 10)
+        draw_text(S, "Зона ожидания", (120, 505), 13, C_DIM, False, "center")
+        # дверь для клиентов
+        rr(S, (60, 40, 30), (DOOR[0] - 34, H - 12, 68, 12), 3)
+        draw_text(S, "ВХОД", (DOOR[0], H - 24), 12, C_DIM, True, "center")
+        # правая зона оборудования
+        self._slot(S, (1070, 120, 190, 180), "Покрасочная камера", upg.get("paint_booth", 0), self._booth)
+        self._slot(S, (1070, 310, 190, 150), "Автомойка", upg.get("car_wash", 0), self._wash)
+        self._slot(S, (1060, 470, 100, 100), "Сканер", upg.get("scanner", 0), self._scanner)
+        self._slot(S, (1172, 470, 100, 100), "Инструменты", upg.get("tools", 0), self._tools)
+        # декорации
+        d = upg.get("decor", 0)
+        if d >= 1:
+            for px in (290, 1010):
+                self._plant(S, px, HUD_H + 105)
+            for k in range(2):
+                pygame.draw.rect(S, (30, 34, 44), (150 + k * 150, HUD_H + 10, 90, 50), border_radius=4)
+                pygame.draw.rect(S, (60, 120, 200) if k else C_ORANGE, (156 + k * 150, HUD_H + 16, 78, 38))
+        if d >= 2:
+            self._plant(S, 270, 690)
+            self._plant(S, 850, 690)
+            rr(S, (130, 40, 50), (300, 590, 480, 70), 20)
+        if d >= 3:
+            rr(S, (20, 20, 28), (440, HUD_H + 8, 300, 46), 8)
+            draw_text(S, "AUTO SERVICE", (590, HUD_H + 30), 30, (255, 90, 160), True, "center")
+            draw_text(S, "AUTO SERVICE", (590, HUD_H + 30), 30, (255, 200, 230), False, "center")
+        if upg.get("speed", 0):
+            draw_text(S, "TURBO" + "!" * upg["speed"], (1010, HUD_H + 24), 20, C_ORANGE, True, "center")
+        self.bg = S
+
+    def _slot(self, S, rect, name, level, painter):
+        rect = pygame.Rect(rect)
+        if level:
+            painter(S, rect, level)
+        else:
+            rr(S, (48, 51, 58), rect, 8)
+            pygame.draw.rect(S, (84, 88, 98), rect, 2, border_radius=8)
+            draw_text(S, "свободно", rect.center, 14, (100, 104, 114), False, "center")
+            draw_text(S, name, (rect.centerx, rect.centery + 18), 12, (100, 104, 114), False, "center")
+
+    def _booth(self, S, r, lv):
+        rr(S, (84, 92, 108), r, 8)
+        rr(S, (200, 210, 225), r.inflate(-20, -30).move(0, 8), 6)
+        pygame.draw.rect(S, C_BLUE, (r.x + 12, r.y + 6, r.w - 24, 10), border_radius=4)
+        pygame.draw.rect(S, (40, 44, 52), (r.centerx - 14, r.y + 50, 28, 70), border_radius=6)
+        draw_text(S, "ПОКРАСКА", (r.centerx, r.bottom - 14), 13, C_TEXT, True, "center")
+
+    def _wash(self, S, r, lv):
+        rr(S, (70, 110, 150), r, 8)
+        pygame.draw.rect(S, (230, 240, 250), (r.x + 12, r.y + 16, 14, r.h - 40), border_radius=6)
+        pygame.draw.rect(S, (230, 240, 250), (r.right - 26, r.y + 16, 14, r.h - 40), border_radius=6)
+        pygame.draw.rect(S, C_BLUE, (r.x + 12, r.y + 8, r.w - 24, 14), border_radius=6)
+        draw_text(S, "МОЙКА", (r.centerx, r.bottom - 16), 14, C_TEXT, True, "center")
+
+    def _scanner(self, S, r, lv):
+        rr(S, (62, 68, 80), (r.x + 10, r.y + 30, 80, 60), 6)
+        pygame.draw.rect(S, (40, 220, 150), (r.x + 18, r.y + 38, 64, 32), border_radius=3)
+        pygame.draw.line(S, (20, 90, 60), (r.x + 18, r.y + 54), (r.x + 82, r.y + 54), 2)
+        draw_text(S, "Сканер", (r.centerx, r.bottom + 2), 12, C_TEXT, False, "center")
+
+    def _tools(self, S, r, lv):
+        c = (190, 60, 50) if lv == 1 else (220, 80, 40)
+        rr(S, c, (r.x + 8, r.y + 20, 84, 70), 6)
+        for k in range(3 + lv):
+            pygame.draw.line(S, shade(c, .6), (r.x + 12, r.y + 30 + k * 14), (r.x + 88, r.y + 30 + k * 14), 3)
+        draw_text(S, "Инструменты", (r.centerx, r.bottom + 2), 12, C_TEXT, False, "center")
+
+    def _plant(self, S, x, y):
+        pygame.draw.rect(S, (150, 90, 60), (x - 12, y - 20, 24, 20), border_radius=4)
+        for a in range(-60, 70, 30):
+            pygame.draw.ellipse(S, (60, 160, 90), (x - 6 + a * 0.35, y - 54 + abs(a) * 0.2, 12, 34))
+
+    def lamps(self, upg):
+        return [(b.pos[0], b.pos[1] - 20) for b in self.bays if self.unlocked(b.i, upg)] + [(150, 600), (1160, 400)]
+
+    def draw_windows(self, surf, hour):
+        for x in (60, 1180, 1100):
+            r = pygame.Rect(x, HUD_H + 8, 80, 52)
+            if hour < 5.5 or hour >= 20.5:
+                sky = (14, 18, 44)
+            elif hour < 7.5 or hour >= 18.5:
+                sky = (240, 150, 90)
+            else:
+                sky = (130, 195, 250)
+            pygame.draw.rect(surf, sky, r)
+            if sky == (14, 18, 44):
+                for k in range(4):
+                    pygame.draw.circle(surf, (230, 230, 255), (r.x + 12 + k * 20, r.y + 10 + (k * 13) % 30), 1)
+            pygame.draw.rect(surf, (200, 205, 215), r, 3)
+            pygame.draw.line(surf, (200, 205, 215), r.midtop, r.midbottom, 2)
+
+    def draw_night(self, surf, hour, upg, outage=False):
+        if hour < 5:
+            a = 175
+        elif hour < 7.5:
+            a = int(lerp(175, 0, (hour - 5) / 2.5))
+        elif hour < 18:
+            a = 0
+        elif hour < 21:
+            a = int(lerp(0, 175, (hour - 18) / 3))
+        else:
+            a = 175
+        if outage:
+            a = 205
+        if a < 5:
+            return
+        dark = pygame.Surface((W, H), pygame.SRCALPHA)
+        dark.fill((10, 14, 38, a))
+        if not outage:
+            for lx, ly in self.lamps(upg):
+                dark.blit(self.glow, (lx - 170, ly - 170), special_flags=pygame.BLEND_RGBA_SUB)
+        surf.blit(dark, (0, 0))
+
+
+class Shop:
+    """Каталог магазина: запчасти, улучшения и кандидаты в сотрудники."""
+    def __init__(self):
+        self.candidates = []
+        self.refresh()
+
+    def refresh(self):
+        names = random.sample(NAMES, 3)
+        self.candidates = []
+        for n in names:
+            sk = random.choice([1, 1, 2, 2, 3])
+            self.candidates.append({"name": n, "skill": sk, "cost": 15000 * sk, "salary": 7000 * sk})
+
+    @staticmethod
+    def upgrade_price(key, level):
+        prices = UPGRADES[key][2]
+        return prices[level] if level < len(prices) else None
+
+
+# ----------------------------------------------------------------------------------------------
+# МИНИ-ИГРЫ РЕМОНТА (упрощённые игровые головоломки)
+# ----------------------------------------------------------------------------------------------
+class MiniGame:
+    title, hint, limit = "Мини-игра", "", 40.0
+
+    def __init__(self, game, car, fault):
+        self.g, self.car, self.fault = game, car, fault
+        self.t, self.done, self.quality, self.failed, self.end_t = 0.0, False, 0.0, False, 0.0
+        if self.limit:
+            self.limit *= 1 + 0.15 * game.upg.get("tools", 0)      # новые инструменты = больше времени
+        self.setup()
+
+    def setup(self):
+        pass
+
+    def handle(self, e):
+        pass
+
+    def tick(self, dt):
+        pass
+
+    def update(self, dt):
+        if self.done:
+            self.end_t += dt
+            return
+        self.t += dt
+        self.tick(dt)
+        if self.limit and self.t >= self.limit and not self.done:
+            self.finish(0.0, True)
+
+    def finish(self, q, failed=False):
+        self.done, self.failed, self.quality = True, failed, clamp(q, 0, 1)
+        self.g.audio.play("error" if failed else "success")
+
+    def draw(self, surf):
+        ov = pygame.Surface((W, H), pygame.SRCALPHA)
+        ov.fill((8, 10, 14, 215))
+        surf.blit(ov, (0, 0))
+        panel(surf, (110, 70, 1060, 580), self.title)
+        draw_text(surf, f"{self.car.model} — {FAULTS[self.fault]['name']}", (1150, 22 + 70), 16, C_DIM, False, "topright")
+        if self.limit and not self.done:
+            f = clamp(1 - self.t / self.limit, 0, 1)
+            rr(surf, (24, 26, 32), (140, 150, 1000, 10), 5)
+            rr(surf, C_BLUE if f > .25 else C_RED, (140, 150, 1000 * f, 10), 5)
+        self.render(surf)
+        for i, l in enumerate(wrap(self.hint, 17, 960)):
+            draw_text(surf, l, (640, 590 + i * 22), 17, C_DIM, False, "midtop")
+        draw_text(surf, "Esc — отмена", (1150, 622), 14, (110, 116, 128), False, "topright")
+        if self.done:
+            rr(surf, (20, 24, 30), (390, 300, 500, 120), 16)
+            rr(surf, C_RED if self.failed else C_GREEN, (390, 300, 500, 120), 16, 3)
+            draw_text(surf, "Не получилось!" if self.failed else "Отлично!", (640, 335), 34, C_RED if self.failed else C_GREEN, True, "center")
+            if not self.failed:
+                draw_text(surf, f"Качество работы: {int(self.quality * 100)}%", (640, 385), 22, C_TEXT, False, "center")
+
+    def render(self, surf):
+        pass
+
+
+class WheelGame(MiniGame):
+    title = "Замена колёс"
+    hint = "Затягивай болты крест-накрест: через один (звёздочкой). После ошибки появятся подсказки."
+    limit = 45.0
+
+    def setup(self):
+        self.c = (640, 380)
+        self.bolts = [(self.c[0] + math.cos(math.radians(-90 + 72 * i)) * 88, self.c[1] + math.sin(math.radians(-90 + 72 * i)) * 88) for i in range(5)]
+        self.order, self.idx, self.mist, self.flash, self.tight = [0, 2, 4, 1, 3], 0, 0, 0.0, [0.0] * 5
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not self.done:
+            for i, (bx, by) in enumerate(self.bolts):
+                if math.hypot(e.pos[0] - bx, e.pos[1] - by) < 30 and not self.tight[i]:
+                    if i == self.order[self.idx]:
+                        self.tight[i] = 1.0
+                        self.idx += 1
+                        self.g.audio.play("tool")
+                        if self.idx >= 5:
+                            self.finish(1 - 0.2 * self.mist)
+                    else:
+                        self.mist += 1
+                        self.flash = 0.5
+                        self.g.audio.play("error", .6)
+                        if self.mist >= 5:
+                            self.finish(0, True)
+
+    def tick(self, dt):
+        self.flash = max(0, self.flash - dt)
+
+    def render(self, surf):
+        cx, cy = self.c
+        pygame.draw.circle(surf, (18, 18, 22), (cx, cy), 165)
+        pygame.draw.circle(surf, (36, 36, 42), (cx, cy), 150)
+        pygame.draw.circle(surf, (196, 200, 210), (cx, cy), 125)
+        pygame.draw.circle(surf, (150, 155, 166), (cx, cy), 125, 6)
+        pygame.draw.circle(surf, (110, 114, 124), (cx, cy), 30)
+        for i, (bx, by) in enumerate(self.bolts):
+            col = C_GREEN if self.tight[i] else (C_RED if self.flash > 0 else (90, 94, 104))
+            pygame.draw.circle(surf, col, (bx, by), 22)
+            pygame.draw.circle(surf, (30, 30, 36), (bx, by), 22, 3)
+            pygame.draw.line(surf, (30, 30, 36), (bx - 10, by), (bx + 10, by), 3)
+            if self.mist >= 1 and not self.tight[i]:
+                draw_text(surf, self.order.index(i) + 1, (bx, by), 18, C_TEXT, True, "center")
+        draw_text(surf, f"Затянуто: {self.idx}/5   Ошибок: {self.mist}", (640, 190), 20, C_TEXT, False, "center")
+
+
+class BatteryGame(MiniGame):
+    title = "Замена аккумулятора"
+    hint = "Запомни порядок мигающих клемм и повтори его. Три ошибки — провал."
+    limit = 60.0
+    COLS = [(220, 60, 60), (70, 130, 235), (240, 200, 60), (80, 200, 110)]
+
+    def setup(self):
+        self.seq = [random.randrange(4) for _ in range(5)]
+        self.phase, self.show_t, self.inp, self.mist, self.glow = "show", 0.0, 0, 0, -1
+
+    def btn(self, i):
+        return pygame.Rect(260 + i * 190, 360, 160, 160)
+
+    def tick(self, dt):
+        if self.phase == "show":
+            self.show_t += dt
+            k = int(self.show_t / 0.8)
+            if k >= len(self.seq):
+                self.phase, self.glow = "input", -1
+            else:
+                new = self.seq[k] if (self.show_t % 0.8) < 0.55 else -1
+                if new != self.glow and new >= 0:
+                    self.g.audio.play("beep", .6)
+                self.glow = new
+        elif self.glow >= 0:
+            self.glow = -1 if self.t % 0.4 < 0.05 else self.glow
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and self.phase == "input" and not self.done:
+            for i in range(4):
+                if self.btn(i).collidepoint(e.pos):
+                    self.glow = i
+                    if i == self.seq[self.inp]:
+                        self.inp += 1
+                        self.g.audio.play("beep")
+                        if self.inp >= len(self.seq):
+                            self.finish(1 - 0.25 * self.mist)
+                    else:
+                        self.mist += 1
+                        self.g.audio.play("error", .6)
+                        self.phase, self.show_t, self.inp = "show", 0.0, 0
+                        if self.mist >= 3:
+                            self.finish(0, True)
+
+    def render(self, surf):
+        rr(surf, (60, 64, 74), (440, 210, 400, 120), 10)
+        draw_text(surf, "АККУМУЛЯТОР", (640, 250), 28, (230, 230, 120), True, "center")
+        draw_text(surf, "ПОВТОРЯЙ" if self.phase == "input" else "ЗАПОМИНАЙ", (640, 292), 20, C_TEXT, False, "center")
+        for i in range(4):
+            r = self.btn(i)
+            c = self.COLS[i]
+            rr(surf, c if self.glow == i else shade(c, .45), r, 18)
+            rr(surf, (20, 20, 24), r, 18, 3)
+        draw_text(surf, f"{self.inp}/{len(self.seq)}   Ошибок: {self.mist}/3", (640, 540), 18, C_DIM, False, "center")
+
+
+class TimingGame(MiniGame):
+    """mode='engine' — остановить ползунок в зелёной зоне; mode='suspension' — удержать маркер в зоне."""
+    def __init__(self, game, car, fault):
+        self.mode = fault
+        MiniGame.__init__(self, game, car, fault)
+
+    @property
+    def title(self):
+        return "Восстановление двигателя" if self.mode == "engine" else "Ремонт подвески"
+
+    @property
+    def hint(self):
+        return ("Нажми ПРОБЕЛ или ЛКМ, когда ползунок в зелёной зоне. 3 попытки, зона сужается."
+                if self.mode == "engine" else "Удерживай ПРОБЕЛ или ЛКМ, чтобы поднимать маркер, и держи его в зелёной зоне.")
+
+    def setup(self):
+        if self.mode == "engine":
+            self.limit = 60.0 * (1 + 0.15 * self.g.upg.get("tools", 0))
+            self.pos, self.dirn, self.rnd, self.scores = 0.0, 1, 0, []
+            self.zone = [(.5, .24), (.3, .16), (.62, .11)]
+        else:
+            self.limit = 0
+            self.m, self.v, self.inz, self.total = 0.5, 0.0, 0.0, 14.0
+
+    def action(self):
+        if self.mode == "engine" and not self.done:
+            c, w = self.zone[self.rnd]
+            d = abs(self.pos - c)
+            self.scores.append(max(0.0, 1 - d / (w / 2)) * 0.5 + 0.5 if d <= w / 2 else 0.0)
+            self.g.audio.play("tool" if d <= w / 2 else "error", .8)
+            self.rnd += 1
+            if self.rnd >= 3:
+                avg = sum(self.scores) / 3
+                self.finish(avg, avg < 0.2)
+
+    def handle(self, e):
+        if (e.type == pygame.KEYDOWN and e.key == pygame.K_SPACE) or (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1):
+            self.action()
+
+    def tick(self, dt):
+        if self.mode == "engine":
+            sp = [1.0, 1.4, 1.8][min(self.rnd, 2)]
+            self.pos += self.dirn * sp * dt
+            if self.pos > 1 or self.pos < 0:
+                self.dirn *= -1
+                self.pos = clamp(self.pos, 0, 1)
+        else:
+            hold = pygame.key.get_pressed()[pygame.K_SPACE] or pygame.mouse.get_pressed()[0]
+            self.v += (-1.5 if hold else 1.0) * dt
+            self.v *= 0.985
+            self.m = clamp(self.m + self.v * dt * 0.8, 0, 1)
+            if self.m in (0, 1):
+                self.v = 0
+            zc = 0.5 + 0.22 * math.sin(self.t * 0.9)
+            if abs(self.m - zc) < 0.11:
+                self.inz += dt
+            if self.t >= self.total:
+                q = self.inz / (self.total * 0.7)
+                self.finish(q, q < 0.2)
+
+    def render(self, surf):
+        if self.mode == "engine":
+            bar = pygame.Rect(240, 340, 800, 50)
+            rr(surf, (24, 26, 32), bar, 12)
+            if self.rnd < 3:
+                c, w = self.zone[self.rnd]
+                rr(surf, C_GREEN, (bar.x + (c - w / 2) * bar.w, bar.y, w * bar.w, bar.h), 8)
+            px = bar.x + self.pos * bar.w
+            pygame.draw.rect(surf, C_ORANGE, (px - 5, bar.y - 14, 10, bar.h + 28), border_radius=4)
+            draw_text(surf, f"Попытка {min(self.rnd + 1, 3)}/3", (640, 250), 26, C_TEXT, True, "center")
+            for i, s in enumerate(self.scores):
+                draw_text(surf, f"{int(s * 100)}%", (540 + i * 100, 450), 22, C_GREEN if s > 0 else C_RED, True, "center")
+        else:
+            bar = pygame.Rect(600, 190, 80, 380)
+            rr(surf, (24, 26, 32), bar, 14)
+            zc = 0.5 + 0.22 * math.sin(self.t * 0.9)
+            rr(surf, C_GREEN, (bar.x, bar.y + (zc - 0.11) * bar.h, bar.w, 0.22 * bar.h), 8)
+            my = bar.y + self.m * bar.h
+            pygame.draw.circle(surf, C_ORANGE, (bar.centerx, my), 18)
+            draw_text(surf, f"В зоне: {self.inz:.1f} с   Осталось: {max(0, self.total - self.t):.0f} с", (640, 165), 18, C_TEXT, False, "center")
+
+
+class HammerGame(MiniGame):
+    title = "Восстановление кузова"
+    hint = "Бей молотком по вмятинам, пока они не исчезли! Всего 8 вмятин."
+    limit = 50.0
+
+    def setup(self):
+        self.area = pygame.Rect(260, 260, 760, 260)
+        self.left, self.hits, self.cur, self.swing, self.cd = 8, 0, None, 0.0, 0.5
+
+    def tick(self, dt):
+        self.swing = max(0, self.swing - dt * 4)
+        if self.cur:
+            self.cur["life"] -= dt
+            if self.cur["life"] <= 0:
+                self.cur = None
+                self.cd = 0.3
+                self.check_end()
+        elif self.left > 0:
+            self.cd -= dt
+            if self.cd <= 0:
+                a = self.area
+                self.cur = {"p": (random.randint(a.x + 60, a.right - 60), random.randint(a.y + 50, a.bottom - 50)), "life": max(1.2, 2.2 - 0.1 * (8 - self.left))}
+                self.left -= 1
+
+    def check_end(self):
+        if self.left == 0 and not self.cur and not self.done:
+            q = self.hits / 8
+            self.finish(q, q < 0.25)
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not self.done:
+            self.swing = 1.0
+            if self.cur and math.hypot(e.pos[0] - self.cur["p"][0], e.pos[1] - self.cur["p"][1]) < 38:
+                self.hits += 1
+                self.cur = None
+                self.cd = 0.25
+                self.g.audio.play("tool")
+                self.check_end()
+            else:
+                self.g.audio.play("click", .5)
+
+    def render(self, surf):
+        rr(surf, self.car.color, self.area, 40)
+        rr(surf, shade(self.car.color, 1.3), self.area, 40, 4)
+        pygame.draw.line(surf, shade(self.car.color, 1.4), (self.area.x + 40, self.area.y + 20), (self.area.right - 40, self.area.y + 20), 3)
+        if self.cur:
+            p = self.cur["p"]
+            f = self.cur["life"] / 2.2
+            blend(surf, (0, 0, 0, 120), (p[0] - 34, p[1] - 22, 68, 44))
+            pygame.draw.arc(surf, (255, 255, 255), (p[0] - 34, p[1] - 22, 68, 44), 0.3, 2.8, 3)
+            pygame.draw.circle(surf, C_RED, p, int(40 * f) + 4, 2)
+        mx, my = pygame.mouse.get_pos()
+        ang = math.radians(-60 + 80 * self.swing)
+        hx, hy = mx + math.cos(ang) * 60, my + math.sin(ang) * 60
+        pygame.draw.line(surf, (150, 100, 60), (mx, my), (hx, hy), 8)
+        pygame.draw.circle(surf, (190, 195, 205), (int(hx), int(hy)), 16)
+        draw_text(surf, f"Исправлено: {self.hits}/8", (640, 215), 22, C_TEXT, True, "center")
+
+
+class ScrubGame(MiniGame):
+    """mode='wash' — смыть грязь, mode='paint' — закрасить кузов. Рисуем мышью с зажатой ЛКМ."""
+    def __init__(self, game, car, fault):
+        self.mode = fault
+        MiniGame.__init__(self, game, car, fault)
+
+    @property
+    def title(self):
+        return "Мойка автомобиля" if self.mode == "wash" else "Покраска автомобиля"
+
+    @property
+    def hint(self):
+        return ("Зажми ЛКМ и води мышью по кузову, чтобы смыть всю грязь." if self.mode == "wash"
+                else "Зажми ЛКМ и закрась грунтовку равномерно. Не задерживайся на одном месте — будут подтёки!")
+
+    def setup(self):
+        self.limit = 40.0 * (1 + 0.15 * self.g.upg.get("tools", 0))
+        self.area = pygame.Rect(240, 250, 800, 260)
+        self.cs = 20
+        self.cols, self.rows = self.area.w // self.cs, self.area.h // self.cs
+        self.cells = [[0] * self.cols for _ in range(self.rows)]
+        self.layer = pygame.Surface(self.area.size, pygame.SRCALPHA)
+        self.drips, self.pc = 0, random.choice(CAR_COLORS) if self.mode == "paint" else None
+        if self.mode == "paint":
+            self.pc = self.car.color
+        else:
+            self.layer.fill((92, 66, 40, 215))                 # сплошная грязь — её нужно смыть
+        self.last = None
+
+    def coverage(self):
+        n = sum(1 for row in self.cells for c in row if c)
+        return n / (self.cols * self.rows)
+
+    def tick(self, dt):
+        if self.done or not pygame.mouse.get_pressed()[0]:
+            self.last = None
+            return
+        mx, my = pygame.mouse.get_pos()
+        if not self.area.collidepoint(mx, my):
+            return
+        lx, ly = mx - self.area.x, my - self.area.y
+        rad = 30 if self.mode == "wash" else 24
+        if self.mode == "wash":
+            pygame.draw.circle(self.layer, (0, 0, 0, 0), (lx, ly), rad)
+        else:
+            for _ in range(8):
+                pygame.draw.circle(self.layer, (*self.pc, 255), (lx + random.randint(-rad, rad) // 2, ly + random.randint(-rad, rad) // 2), random.randint(8, 14))
+        for r in range(max(0, (ly - rad) // self.cs), min(self.rows, (ly + rad) // self.cs + 1)):
+            for c in range(max(0, (lx - rad) // self.cs), min(self.cols, (lx + rad) // self.cs + 1)):
+                cx, cy = c * self.cs + self.cs / 2, r * self.cs + self.cs / 2
+                if math.hypot(cx - lx, cy - ly) < rad:
+                    self.cells[r][c] += 1
+                    if self.mode == "paint" and self.cells[r][c] == 70:
+                        self.drips += 1
+        if random.random() < 0.3:
+            self.g.audio.play("tool", .25)
+        cov = self.coverage()
+        if cov >= 0.94:
+            q = 0.65 + 0.35 * (1 - self.t / self.limit) - 0.03 * self.drips
+            self.finish(q)
+
+    def render(self, surf):
+        base = (160, 164, 172) if self.mode == "paint" else self.car.color
+        rr(surf, base, self.area, 40)
+        pygame.draw.rect(surf, shade(base, 1.25), (self.area.x + 40, self.area.y + 16, self.area.w - 80, 4), border_radius=2)
+        surf.blit(self.layer, self.area.topleft)
+        if self.mode == "wash":
+            blend(surf, (255, 255, 255, 35), (self.area.x + 30, self.area.y + 10, 300, 50), "rect", 20)
+        rr(surf, (230, 240, 255) if self.mode == "wash" else (255, 255, 255), self.area, 40, 3)
+        draw_text(surf, f"Готово: {int(self.coverage() * 100)}%", (640, 205), 24, C_TEXT, True, "center")
+        if self.mode == "paint":
+            draw_text(surf, f"Подтёки: {self.drips}", (640, 540), 18, C_RED if self.drips else C_DIM, False, "center")
+        mx, my = pygame.mouse.get_pos()
+        pygame.draw.circle(surf, (255, 255, 255), (mx, my), 26 if self.mode == "wash" else 20, 2)
+        if pygame.mouse.get_pressed()[0] and self.area.collidepoint(mx, my):
+            for _ in range(5):
+                col = (200, 230, 255) if self.mode == "wash" else self.pc
+                pygame.draw.circle(surf, col, (mx + random.randint(-30, 30), my + random.randint(-30, 30)), random.randint(2, 5))
+
+
+class FuseGame(MiniGame):
+    title = "Диагностика электроники"
+    hint = "Находи и нажимай на загоревшиеся красным предохранители, пока они не перегорели."
+    limit = 0
+
+    def setup(self):
+        self.rects = [pygame.Rect(300 + (i % 4) * 170, 250 + (i // 4) * 110, 120, 80) for i in range(12)]
+        self.act, self.life, self.rnd, self.hits, self.cd, self.ok_i = None, 0, 0, 0, 0.6, -1
+
+    def tick(self, dt):
+        self.ok_i = self.ok_i if self.t % 0.4 < 0.3 else -1
+        if self.act is None:
+            self.cd -= dt
+            if self.cd <= 0 and self.rnd < 10:
+                self.act = random.randrange(12)
+                self.life = 1.5 - 0.06 * self.rnd
+                self.rnd += 1
+                self.g.audio.play("beep", .5)
+            elif self.rnd >= 10 and self.cd <= 0 and not self.done:
+                q = self.hits / 10
+                self.finish(q, q < 0.3)
+        else:
+            self.life -= dt
+            if self.life <= 0:
+                self.act, self.cd = None, 0.4
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and self.act is not None and not self.done:
+            if self.rects[self.act].collidepoint(e.pos):
+                self.hits += 1
+                self.ok_i = self.act
+                self.act, self.cd = None, 0.4
+                self.g.audio.play("click")
+
+    def render(self, surf):
+        rr(surf, (30, 34, 40), (270, 220, 740, 340), 14)
+        for i, r in enumerate(self.rects):
+            on = i == self.act
+            rr(surf, (230, 232, 240), r, 10)
+            rr(surf, (255, 90, 90) if on else (90, 170, 120) if i == self.ok_i else (120, 125, 135), r.inflate(-24, -30), 8)
+            pygame.draw.rect(surf, (190, 190, 200), (r.x + 8, r.bottom - 6, 12, 10))
+            pygame.draw.rect(surf, (190, 190, 200), (r.right - 20, r.bottom - 6, 12, 10))
+            if on:
+                blend(surf, (255, 80, 80, 90), r.inflate(20, 20), "rect", 16)
+        draw_text(surf, f"Исправлено: {self.hits}/10   Раунд: {min(self.rnd, 10)}/10", (640, 190), 20, C_TEXT, False, "center")
+
+
+class RestoreGame(MiniGame):
+    title = "Восстановление ретро-авто"
+    hint = "Расчищай ржавые детали по порядку: нажимай плитки от 1 до 9."
+    limit = 35.0
+
+    def setup(self):
+        nums = list(range(1, 10))
+        random.shuffle(nums)
+        self.tiles = [(nums[i], pygame.Rect(430 + (i % 3) * 140, 230 + (i // 3) * 110, 130, 100)) for i in range(9)]
+        self.nxt, self.mist, self.flash, self.cleared = 1, 0, 0.0, set()
+
+    def tick(self, dt):
+        self.flash = max(0, self.flash - dt)
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not self.done:
+            for n, r in self.tiles:
+                if r.collidepoint(e.pos) and n not in self.cleared:
+                    if n == self.nxt:
+                        self.cleared.add(n)
+                        self.nxt += 1
+                        self.g.audio.play("tool")
+                        if self.nxt > 9:
+                            self.finish(clamp(1 - self.mist * 0.12 - 0.3 * self.t / self.limit, 0.3, 1))
+                    else:
+                        self.mist += 1
+                        self.flash = 0.4
+                        self.g.audio.play("error", .6)
+
+    def render(self, surf):
+        for n, r in self.tiles:
+            if n in self.cleared:
+                rr(surf, (200, 205, 215), r, 10)
+                pygame.draw.line(surf, C_GREEN, (r.x + 40, r.centery), (r.centerx - 5, r.centery + 20), 6)
+                pygame.draw.line(surf, C_GREEN, (r.centerx - 5, r.centery + 20), (r.right - 30, r.y + 25), 6)
+            else:
+                rr(surf, (140, 76, 40) if self.flash <= 0 else C_RED, r, 10)
+                for k in range(4):
+                    pygame.draw.circle(surf, (96, 50, 26), (r.x + 20 + (n * 37 + k * 31) % 90, r.y + 18 + (n * 17 + k * 23) % 60), 9)
+                draw_text(surf, n, r.center, 40, C_TEXT, True, "center")
+        draw_text(surf, f"Следующая: {min(self.nxt, 9)}   Ошибок: {self.mist}", (640, 190), 20, C_TEXT, False, "center")
+
+
+class TuningGame(MiniGame):
+    title = "Визуальный тюнинг"
+    hint = "Выбери цвет, спойлер и диски, затем нажми «Применить». Тюнинг всегда удаётся на 100%."
+    limit = 0
+
+    def setup(self):
+        self.col, self.spo, self.rim = self.car.color, self.car.spoiler, self.car.rim
+
+    def handle(self, e):
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not self.done:
+            for i, c in enumerate(CAR_COLORS):
+                if pygame.Rect(200 + i * 60, 520, 48, 48).collidepoint(e.pos):
+                    self.col = c
+                    self.g.audio.play("click")
+            if pygame.Rect(760, 520, 120, 48).collidepoint(e.pos):
+                self.spo = not self.spo
+                self.g.audio.play("click")
+            if pygame.Rect(890, 520, 120, 48).collidepoint(e.pos):
+                self.rim = 1 - self.rim
+                self.g.audio.play("click")
+            if pygame.Rect(1020, 520, 120, 48).collidepoint(e.pos):
+                self.car.color, self.car.spoiler, self.car.rim = self.col, self.spo, self.rim
+                self.finish(1.0)
+
+    def render(self, surf):
+        spr = render_car(self.car.cls, self.col, (), 0, 0, self.spo, self.rim)
+        spr = pygame.transform.smoothscale(spr, (780, 442))
+        surf.blit(spr, (250, 130))
+        for i, c in enumerate(CAR_COLORS):
+            r = pygame.Rect(200 + i * 60, 520, 48, 48)
+            rr(surf, c, r, 10)
+            if c == self.col:
+                rr(surf, C_ORANGE, r.inflate(6, 6), 12, 3)
+        for r, lab, on in ((pygame.Rect(760, 520, 120, 48), "Спойлер", self.spo), (pygame.Rect(890, 520, 120, 48), "Диски", self.rim),
+                           (pygame.Rect(1020, 520, 120, 48), "Применить", False)):
+            rr(surf, C_ORANGE if (on or lab == "Применить") else C_PANEL2, r, 10)
+            draw_text(surf, lab, r.center, 18, C_TEXT, True, "center")
+
+
+class TestDriveGame(MiniGame):
+    """Виртуальный тест-драйв на закрытой площадке: объезжай конусы. W/S или ↑/↓ — смена полосы."""
+    title = "Тест-драйв на закрытой площадке"
+    hint = "W/S или стрелки ↑/↓ — меняй полосу и объезжай конусы. Esc — вернуться без тест-драйва."
+    limit = 0
+
+    def setup(self):
+        self.lane, self.cones, self.hit, self.spawn, self.total, self.crash, self.off = 1, [], 0, 0.0, 16.0, 0.0, 0.0
+        self.g.audio.loop("engine", True)
+
+    def handle(self, e):
+        if e.type == pygame.KEYDOWN:
+            if e.key in (pygame.K_w, pygame.K_UP):
+                self.lane = max(0, self.lane - 1)
+            if e.key in (pygame.K_s, pygame.K_DOWN):
+                self.lane = min(2, self.lane + 1)
+
+    def tick(self, dt):
+        self.off = (self.off + dt * 420) % 80
+        self.spawn -= dt
+        if self.spawn <= 0:
+            self.cones.append([1100, random.randrange(3)])
+            self.spawn = 0.7
+        for c in self.cones:
+            c[0] -= 420 * dt
+            if 260 < c[0] < 420 and c[1] == self.lane and self.crash <= 0:
+                self.hit += 1
+                self.crash = 0.8
+                self.g.audio.play("error", .6)
+        self.cones = [c for c in self.cones if c[0] > 150]
+        self.crash = max(0, self.crash - dt)
+        if self.t >= self.total:
+            self.g.audio.loop("engine", False)
+            self.finish(1 - 0.25 * self.hit, False)
+
+    def render(self, surf):
+        road = pygame.Rect(150, 220, 980, 330)
+        rr(surf, (60, 64, 72), road, 10)
+        for ly in (330, 440):
+            for x in range(road.x - int(self.off), road.right, 80):
+                pygame.draw.rect(surf, (230, 230, 120), (max(road.x, x), ly, 40, 5))
+        for c in self.cones:
+            y = 275 + c[1] * 110
+            pygame.draw.polygon(surf, C_ORANGE, [(c[0], y + 20), (c[0] + 28, y + 20), (c[0] + 14, y - 22)])
+        spr = render_car(self.car.cls, self.car.color, (), 0, 0, self.car.spoiler, self.car.rim)
+        dy = (random.randint(-3, 3) if self.crash > 0 else 0)
+        surf.blit(spr, (170, 275 + self.lane * 110 - 138 + 50 + dy))
+        draw_text(surf, f"Осталось {max(0, self.total - self.t):.0f} с    Столкновений: {self.hit}", (640, 190), 20, C_TEXT, False, "center")
+
+
+MINIGAMES = {"wheels": WheelGame, "battery": BatteryGame, "engine": TimingGame, "suspension": TimingGame,
+             "body": HammerGame, "wash": ScrubGame, "paint": ScrubGame, "electronics": FuseGame,
+             "restore": RestoreGame, "tuning": TuningGame}
+
+
+# ----------------------------------------------------------------------------------------------
+# ГЛАВНЫЙ КЛАСС ИГРЫ
+# ----------------------------------------------------------------------------------------------
+class Game:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("Car Mechanic Simulator — Симулятор автосервиса")
+        self.saver = SaveManager()
+        self.settings = {"music": .5, "sfx": .7, "voice": .9, "subs": True, "fullscreen": False, "autosave": True}
+        self.settings.update(self.saver.load_settings())
+        try:                                # SCALED — окно масштабируется под любой размер с сохранением пропорций
+            flags = pygame.SCALED | pygame.RESIZABLE | (pygame.FULLSCREEN if self.settings["fullscreen"] else 0)
+            self.screen = pygame.display.set_mode((W, H), flags)
+        except Exception:
+            self.screen = pygame.display.set_mode((W, H), pygame.RESIZABLE)
+        self.clock = pygame.time.Clock()
+        self.audio = AudioManager(self.settings)
+        self.garage, self.shop = Garage(), Shop()
+        self.state, self.prev_state = "menu", "menu"
+        self.hits, self.sliders, self.drag = [], [], None
+        self.t = 0.0
+        self.running = True
+        self.reset_world()
+
+    # ------------------------------------------------------------ состояние мира
+    def reset_world(self):
+        self.money, self.level, self.xp, self.rep, self.satisf = 100000, 1, 0, 5.0, 80.0
+        self.upg, self.employees, self.achv = {}, [], set()
+        self.orders_done, self.day, self.minutes = 0, 1, 8 * 60.0
+        self.parts, self.stats = {}, {}
+        self.daily = self.new_daily()
+        self.task = self.new_task()
+        self.player = Player()
+        self.customers, self.cars, self.fx, self.notes = [], [], [], []
+        self.garage.bays = [Bay(i) for i in range(6)]
+        self.garage.build(self.upg)
+        self.spawn_t, self.event_t, self.autosave_t, self.ach_t = 8.0, 100.0, 60.0, 0.0
+        self.diag, self.mg, self.discount, self.outage = None, None, 1.0, 0.0
+        self.shop_tab, self.gate_open, self.hood_msg = "parts", 0.0, 0.0
+        self.shop.refresh()
+        self.summary = None
+
+    def new_daily(self):
+        return {"earned": 0, "expenses": 0, "cars": 0, "repairs": 0, "lost": 0, "diag": 0}
+
+    def new_task(self):
+        kind = random.choice(["cars", "earn", "diag"])
+        if kind == "cars":
+            n = random.randint(2, 3 + self.level // 3)
+            return {"kind": kind, "goal": n, "text": f"Обслужить автомобилей: {n}", "reward": 8000 * n, "done": False}
+        if kind == "earn":
+            n = random.randint(4, 8) * 10000 * (1 + self.level // 4)
+            return {"kind": kind, "goal": n, "text": f"Заработать за день: {money(n)}", "reward": n // 5, "done": False}
+        n = random.randint(2, 4)
+        return {"kind": kind, "goal": n, "text": f"Провести диагностик: {n}", "reward": 6000 * n, "done": False}
+
+    def task_progress(self):
+        k = self.task["kind"]
+        return {"cars": self.daily["cars"], "earn": self.daily["earned"], "diag": self.daily["diag"]}[k]
+
+    def to_dict(self):
+        return {"money": self.money, "level": self.level, "xp": self.xp, "rep": self.rep, "satisf": self.satisf,
+                "upgrades": self.upg, "employees": [e.to_dict() for e in self.employees],
+                "achievements": sorted(self.achv), "orders_done": self.orders_done, "day": self.day,
+                "minutes": self.minutes, "parts": self.parts, "stats": self.stats}
+
+    def new_game(self):
+        self.reset_world()
+        self.state = "playing"
+        self.audio.say("assistant", VOICE_LINES["ast_welcome"][1], "ast_welcome")
+        self.notify("Новая игра! Стартовый баланс 100 000 тг", C_BLUE)
+
+    def load_game(self):
+        d = self.saver.load()
+        if not d:
+            return self.notify("Сохранение не найдено", C_RED)
+        self.reset_world()
+        self.money, self.level, self.xp = d.get("money", 100000), d.get("level", 1), d.get("xp", 0)
+        self.rep, self.satisf = d.get("rep", 5.0), d.get("satisf", 80.0)
+        self.upg, self.achv = d.get("upgrades", {}), set(d.get("achievements", []))
+        self.orders_done, self.day, self.minutes = d.get("orders_done", 0), d.get("day", 1), d.get("minutes", 480.0)
+        self.parts, self.stats = d.get("parts", {}), d.get("stats", {})
+        for i, e in enumerate(d.get("employees", [])):
+            self.employees.append(Employee(e["name"], e["skill"], e["salary"], i))
+        self.garage.build(self.upg)
+        self.state = "playing"
+        self.notify("Игра загружена", C_GREEN)
+
+    def save_game(self, auto=False):
+        if self.saver.save(self.to_dict()):
+            self.notify("Автосохранение" if auto else "Игра сохранена", C_DIM if auto else C_GREEN)
+        else:
+            self.notify("Ошибка сохранения", C_RED)
+
+    def save_settings(self):
+        self.settings.update({"music": self.audio.vol["music"], "sfx": self.audio.vol["sfx"], "voice": self.audio.vol["voice"], "subs": self.audio.subs_on})
+        self.settings["fullscreen"] = bool(pygame.display.get_surface().get_flags() & pygame.FULLSCREEN)
+        self.saver.save_settings(self.settings)
+
+    # ------------------------------------------------------------ экономика и прогресс
+    def notify(self, s, color=C_TEXT):
+        self.notes.append([s, color, 4.5])
+        self.notes = self.notes[-5:]
+
+    def floaty(self, s, x, y, color):
+        self.fx.append([s, x, y, color, 1.6])
+
+    def add_money(self, v, x=None, y=None, income=True):
+        self.money += v
+        if income:
+            self.stats["earned"] = self.stats.get("earned", 0) + v
+            self.daily["earned"] += v
+        if x is not None:
+            self.floaty(("+" if v > 0 else "") + money(v), x, y, C_GREEN if v > 0 else C_RED)
+
+    def add_rep(self, v):
+        self.rep = clamp(self.rep + v, 0, 100)
+
+    def add_xp(self, v):
+        self.xp += v
+        while self.xp >= self.level * 120:
+            self.xp -= self.level * 120
+            self.level += 1
+            self.audio.play("levelup")
+            self.audio.say("assistant", VOICE_LINES["ast_level"][1], "ast_level")
+            self.notify(f"Новый уровень: {self.level}!", C_GOLD)
+            if any(self.level == u[3] for u in UPGRADES.values()):
+                self.audio.say("assistant", VOICE_LINES["ast_equip"][1], "ast_equip")
+
+    def upgrade_buy(self, key):
+        lv = self.upg.get(key, 0)
+        price = Shop.upgrade_price(key, lv)
+        if price is None:
+            return
+        price = int(price * self.discount)
+        if self.level < UPGRADES[key][3]:
+            return self.notify(f"Нужен {UPGRADES[key][3]} уровень", C_RED)
+        if self.money < price:
+            self.audio.play("error")
+            return self.notify("Недостаточно денег", C_RED)
+        self.money -= price
+        self.upg[key] = lv + 1
+        self.daily["expenses"] += price
+        self.garage.build(self.upg)                     # фон перерисовывается — улучшение видно в сервисе
+        self.audio.play("register")
+        self.notify(f"Куплено: {UPGRADES[key][0]}", C_GREEN)
+
+    def buy_part(self, f, n=1):
+        cost = int(FAULTS[f]["price"] * self.discount) * n
+        if self.money < cost:
+            self.audio.play("error")
+            return self.notify("Недостаточно денег", C_RED)
+        self.money -= cost
+        self.daily["expenses"] += cost
+        self.parts[f] = self.parts.get(f, 0) + n
+        self.audio.play("coin")
+        self.audio.say("mechanic", VOICE_LINES["mech_parts"][1], "mech_parts")
+
+    def hire(self, cand):
+        if len(self.employees) >= 4:
+            return self.notify("Максимум 4 сотрудника", C_RED)
+        if self.money < cand["cost"]:
+            self.audio.play("error")
+            return self.notify("Недостаточно денег", C_RED)
+        self.money -= cand["cost"]
+        self.employees.append(Employee(cand["name"], cand["skill"], cand["salary"], len(self.employees)))
+        self.shop.candidates.remove(cand)
+        self.audio.play("register")
+        self.notify(f"Нанят сотрудник: {cand['name']}", C_GREEN)
+
+    def fire(self, e):
+        e.release()
+        self.employees.remove(e)
+
+    # ------------------------------------------------------------ клиенты и машины
+    def make_car(self, vip=False):
+        pool = [m for m in CAR_MODELS if m[2] <= self.rep] or CAR_MODELS[:3]
+        if vip:
+            pool = [m for m in pool if m[1] in ("Премиум", "Спорт", "Внедорожник")] or pool
+        model, cls, _ = random.choice(pool)
+        rare = random.random() < 0.06
+        color = (240, 200, 70) if rare else random.choice(CAR_COLORS)
+        pool_f = ["wheels", "engine", "suspension", "body", "battery", "electronics"]
+        if self.upg.get("paint_booth"):
+            pool_f.append("paint")
+        if self.upg.get("car_wash"):
+            pool_f.append("wash")
+        if self.level >= 3 and cls in ("Спорт", "Премиум", "Электро"):
+            pool_f.append("tuning")
+        n = 1 + (random.random() < 0.5) + (self.rep > 40 and random.random() < 0.35)
+        faults = random.sample(pool_f, min(n, len(pool_f)))
+        if cls == "Ретро" and random.random() < 0.7:
+            faults[0] = "restore"
+            faults = list(dict.fromkeys(faults))
+        return Car(model, cls, color, faults, rare)
+
+    def spawn_customer(self, vip=False, urgent=False):
+        waiting = [c for c in self.customers if c.state in ("enter", "wait")]
+        if len(waiting) >= 3:
+            return
+        c = Customer(vip, urgent)
+        c.car = self.make_car(vip)
+        c.car.customer = c
+        self.customers.append(c)
+        self.audio.play("door")
+        self.audio.say("assistant", VOICE_LINES["ast_new"][1], "ast_new")
+        self.requeue()
+
+    def requeue(self):
+        k = 0
+        for c in self.customers:
+            if c.state in ("enter", "wait"):
+                c.target = QUEUE[min(k, 2)]
+                k += 1
+
+    def accept_customer(self, c):
+        bay = self.garage.free_bay(self.upg)
+        if not bay:
+            return self.notify("Нет свободных рабочих мест!", C_RED)
+        car = c.car
+        car.bay, bay.car = bay, car
+        car.path = [(bay.ground[0], LANE_Y), bay.ground]
+        car.x, car.y = float(GATE_X), float(LANE_Y)
+        self.cars.append(car)
+        used = {x.sofa for x in self.customers if x.sofa is not None}
+        c.sofa = next((i for i in range(3) if i not in used), 0)
+        c.state, c.target = "accepted", SOFA[c.sofa]
+        c.deadline = 300 if c.urgent else None
+        self.audio.say("client", VOICE_LINES["cust_hello"][1], "cust_hello")
+        self.audio.say("client", FAULTS[car.faults[0]]["complaint"])
+        self.notify(f"Принят: {car.model} ({car.cls}) — {FAULTS[car.faults[0]]['complaint']}", C_ORANGE)
+        self.audio.play("door", .6)
+        self.requeue()
+
+    def start_diagnose(self, car):
+        if car.diagnosed:
+            return self.notify("Автомобиль уже продиагностирован", C_DIM)
+        if self.diag:
+            return
+        dur = 3.5 / (2 if self.upg.get("scanner") else 1)
+        self.diag = {"car": car, "t": 0.0, "dur": dur}
+        car.hood_t = 1.0
+        self.audio.say("client", VOICE_LINES["cust_price"][1], "cust_price")
+
+    def start_repair(self, car):
+        if not car.diagnosed:
+            return self.notify("Сначала проведите диагностику (F)", C_RED)
+        if not car.remaining:
+            return self.notify("Все неисправности устранены — выдайте автомобиль (E)", C_GREEN)
+        if car.worker:
+            return self.notify("Этим автомобилем уже занят сотрудник", C_RED)
+        f = car.remaining[0]
+        if self.parts.get(f, 0) <= 0:
+            self.audio.play("error")
+            return self.notify(f"Нужна деталь: {FAULTS[f]['part']} (B — магазин)", C_RED)
+        car.hood_t = 1.0 if f in ("engine", "battery", "electronics") else car.hood_t
+        self.mg = MINIGAMES[FAULTS[f]["game"]](self, car, f)
+        self.state = "minigame"
+
+    def complete_repair(self, car, f, quality, by="player"):
+        car.fixed.append(f)
+        car.qualities.append(quality)
+        base = FAULTS[f]["xp"]
+        if by == "player":
+            self.add_xp(int(base * (0.7 + quality * 0.6)))
+        else:
+            self.add_xp(int(base * 0.4))
+        self.daily["repairs"] += 1
+        self.stats["repairs"] = self.stats.get("repairs", 0) + 1
+        self.audio.play("success")
+        if not car.remaining:
+            car.hood_t = 0.0
+            self.audio.say("mechanic", VOICE_LINES["mech_ready"][1], "mech_ready")
+            self.notify(f"{car.model} готов к выдаче! (E)", C_GREEN)
+
+    def handover(self, car, by="player"):
+        if car.remaining or car.moving:
+            return
+        c = car.customer
+        mult = CAR_CLASSES[car.cls] * (2.5 if car.rare else 1) * (1.6 if c.vip else 1)
+        fees = sum(FAULTS[f]["fee"] for f in car.faults) * mult
+        q = sum(car.qualities) / max(1, len(car.qualities))
+        bonus = 1 + 0.25 * (q - 0.5) + 0.05 * self.upg.get("tools", 0)
+        if c.urgent and c.deadline is not None:
+            bonus += 0.3 if c.deadline > 0 else -0.2
+        bonus *= 0.85 + self.satisf / 400
+        pay = int(fees * bonus)
+        self.add_money(pay, car.x, car.y - 100)
+        self.orders_done += 1
+        self.daily["cars"] += 1
+        self.stats["rare"] = self.stats.get("rare", 0) + (1 if car.rare else 0)
+        self.stats["vip"] = self.stats.get("vip", 0) + (1 if c.vip else 0)
+        self.add_xp(20 + (30 if c.vip else 0))
+        self.add_rep(1.5 + q * 2.5 + (2 if c.vip else 0) + self.upg.get("decor", 0) * 0.3)
+        self.satisf = clamp(self.satisf + (q - 0.45) * 12, 0, 100)
+        self.audio.play("register")
+        self.audio.play("coin")
+        self.audio.say("client", VOICE_LINES["cust_thanks"][1], "cust_thanks")
+        car.state = "leaving"
+        car.path = [(car.x, LANE_Y), (GATE_X, LANE_Y)]
+        if car.bay:
+            car.bay.car = None
+        c.state, c.target = "leave", (DOOR[0], DOOR[1] + 30)
+        self.gate_open = 1.0
+        if by == "employee":
+            self.notify("Сотрудник выдал автомобиль", C_BLUE)
+
+    # ------------------------------------------------------------ события и день
+    def random_event(self):
+        ev = random.choice(["vip", "urgent", "tip", "inspect", "outage", "sale", "rare"])
+        if ev == "vip":
+            self.notify("Событие: приехал VIP-клиент!", C_GOLD)
+            self.spawn_customer(vip=True)
+        elif ev == "urgent":
+            self.notify("Событие: срочный заказ! Награда выше, если успеть.", C_RED)
+            self.spawn_customer(urgent=True)
+        elif ev == "tip":
+            v = random.randint(3, 12) * 1000
+            self.add_money(v)
+            self.audio.play("coin")
+            self.notify(f"Событие: щедрые чаевые +{money(v)}", C_GREEN)
+        elif ev == "inspect":
+            good = random.random() < 0.6 + self.rep / 250
+            self.add_rep(3 if good else -3)
+            self.notify("Проверка: " + ("всё отлично, репутация выросла!" if good else "найдены замечания, репутация упала"), C_GREEN if good else C_RED)
+        elif ev == "outage":
+            self.outage = 14.0
+            self.notify("Событие: отключили свет! Ненадолго.", C_GOLD)
+        elif ev == "sale":
+            self.discount = 0.8
+            self.notify("Событие: скидка 20% на запчасти и улучшения до конца дня!", C_BLUE)
+        else:
+            self.notify("Событие: редкий автомобиль замечен в городе!", C_GOLD)
+            self.spawn_customer(vip=random.random() < .4)
+
+    def end_day(self):
+        pay = sum(e.salary for e in self.employees)
+        if pay:
+            self.money -= pay
+            self.daily["expenses"] += pay
+            self.audio.play("register")
+        self.summary = dict(self.daily, day=self.day, salary=pay, rep=self.rep, satisf=self.satisf)
+        self.day += 1
+        self.daily = self.new_daily()
+        if not self.task["done"]:
+            self.notify("Ежедневное задание не выполнено", C_DIM)
+        self.task = self.new_task()
+        self.discount = 1.0
+        self.shop.refresh()
+        self.satisf = clamp(self.satisf - 1, 0, 100)
+        if self.settings.get("autosave", True):
+            self.save_game(True)
+        self.state = "daystats"
+
+    # ------------------------------------------------------------ обновление
+    @property
+    def hour(self):
+        return (self.minutes / 60.0) % 24
+
+    def find_targets(self):
+        p = self.player
+        cust = min((c for c in self.customers if c.state == "wait" and math.hypot(p.x - c.x, p.y - c.y) < 140),
+                   key=lambda c: math.hypot(p.x - c.x, p.y - c.y), default=None)
+        car = min((c for c in self.cars if c.state == "parked" and math.hypot(p.x - c.x, p.y - (c.y + 40)) < 150),
+                  key=lambda c: math.hypot(p.x - c.x, p.y - (c.y + 40)), default=None)
+        return cust, car
+
+    def update_play(self, dt):
+        self.minutes += dt * 2.0
+        if self.minutes >= 24 * 60:
+            self.minutes -= 24 * 60
+            self.end_day()
+        self.player.update(dt, self.audio)
+        for c in self.customers:
+            c.update(self, dt)
+            if c.deadline is not None:
+                c.deadline -= dt
+        self.customers = [c for c in self.customers if not c.dead]
+        for car in self.cars:
+            car.update(dt)
+        self.cars = [c for c in self.cars if not (c.state == "leaving" and not c.path)]
+        for e in self.employees:
+            e.update(self, dt)
+        self.audio.loop("engine", any(c.moving for c in self.cars))
+        self.gate_open = max(self.gate_open - dt * .6, 1.0 if any(c.moving for c in self.cars) else 0.0)
+        # диагностика
+        _, near = self.find_targets()
+        self.player.working = bool(self.diag)
+        if self.diag:
+            d = self.diag
+            if near is not d["car"]:
+                self.diag = None
+                self.notify("Диагностика прервана — вы отошли", C_RED)
+            else:
+                d["t"] += dt
+                if int(d["t"] * 5) % 3 == 0:
+                    pass
+                if d["t"] >= d["dur"]:
+                    d["car"].diagnosed = True
+                    self.diag = None
+                    self.daily["diag"] += 1
+                    self.stats["diag"] = self.stats.get("diag", 0) + 1
+                    self.audio.play("beep")
+                    self.audio.say("mechanic", VOICE_LINES["mech_diag"][1], "mech_diag")
+                    names = ", ".join(FAULTS[f]["name"] for f in car_faults(d["car"]))
+                    self.notify("Диагностика: " + names, C_BLUE)
+                    self.add_xp(6)
+                    if not d["car"].remaining or d["car"].hood_t:
+                        d["car"].hood_t = 0.0
+        # появление клиентов
+        if 8 <= self.hour < 21:
+            self.spawn_t -= dt
+            if self.spawn_t <= 0:
+                self.spawn_t = max(16, 42 - self.rep * 0.25) * random.uniform(.8, 1.2)
+                self.spawn_customer(vip=self.rep > 30 and random.random() < 0.08)
+        self.event_t -= dt
+        if self.event_t <= 0:
+            self.event_t = random.uniform(110, 170)
+            self.random_event()
+        self.outage = max(0, self.outage - dt)
+        self.autosave_t -= dt
+        if self.autosave_t <= 0:
+            self.autosave_t = 60
+            if self.settings.get("autosave", True):
+                self.save_game(True)
+        self.ach_t -= dt
+        if self.ach_t <= 0:
+            self.ach_t = 1.0
+            self.check_achievements()
+            if not self.task["done"] and self.task_progress() >= self.task["goal"]:
+                self.task["done"] = True
+                self.add_money(self.task["reward"], income=False)
+                self.add_xp(40)
+                self.audio.play("success")
+                self.notify(f"Задание дня выполнено! +{money(self.task['reward'])}", C_GOLD)
+        for n in self.notes:
+            n[2] -= dt
+        self.notes = [n for n in self.notes if n[2] > 0]
+        for f in self.fx:
+            f[2] -= 30 * dt
+            f[4] -= dt
+        self.fx = [f for f in self.fx if f[4] > 0]
+
+    def check_achievements(self):
+        for k, (name, desc, cond) in ACHIEVEMENTS.items():
+            if k not in self.achv and cond(self):
+                self.achv.add(k)
+                self.add_xp(50)
+                self.audio.play("success")
+                self.notify(f"Достижение: {name}!", C_GOLD)
+
+    # ------------------------------------------------------------ ввод
+    def handle_event(self, e):
+        if e.type == pygame.QUIT:
+            self.running = False
+            return
+        if e.type == pygame.KEYDOWN and e.key == pygame.K_F11:
+            pygame.display.toggle_fullscreen()
+            return
+        # UI-клики (кнопки и ползунки, зарегистрированные при отрисовке)
+        if e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+            for rect, setter in reversed(self.sliders):
+                if rect.inflate(0, 24).collidepoint(e.pos):
+                    self.drag = (rect, setter)
+                    setter(clamp((e.pos[0] - rect.x) / rect.w, 0, 1))
+                    return
+            for rect, cb in reversed(self.hits):
+                if rect.collidepoint(e.pos):
+                    self.audio.play("click")
+                    cb()
+                    return
+        if e.type == pygame.MOUSEMOTION and self.drag:
+            rect, setter = self.drag
+            setter(clamp((e.pos[0] - rect.x) / rect.w, 0, 1))
+        if e.type == pygame.MOUSEBUTTONUP and self.drag:
+            self.drag = None
+            self.audio.apply_volumes()
+            self.save_settings()
+        if self.state == "minigame" and self.mg:
+            if e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
+                self.audio.loop("engine", False)
+                self.mg, self.state = None, "playing"
+                return
+            self.mg.handle(e)
+            return
+        if e.type != pygame.KEYDOWN:
+            return
+        k = e.key
+        if self.state == "playing":
+            cust, car = self.find_targets()
+            if k == pygame.K_ESCAPE:
+                self.state = "paused"
+            elif k == pygame.K_e:
+                if car and not car.remaining:
+                    self.handover(car)
+                elif cust:
+                    self.accept_customer(cust)
+                elif car:
+                    car.hood_t = 0.0 if car.hood_t else 1.0
+                    self.audio.play("door", .5)
+                elif math.hypot(self.player.x - DOOR[0], self.player.y - DOOR[1]) < 120:
+                    self.audio.play("door")
+                    self.notify("Вы открыли дверь", C_DIM)
+                else:
+                    self.notify("Рядом нет объектов для взаимодействия", C_DIM)
+            elif k == pygame.K_f:
+                self.start_diagnose(car) if car else self.notify("Подойдите к автомобилю", C_DIM)
+            elif k == pygame.K_r:
+                self.start_repair(car) if car else self.notify("Подойдите к автомобилю", C_DIM)
+            elif k == pygame.K_t:
+                if car and not car.remaining:
+                    self.mg = TestDriveGame(self, car, car.faults[0])
+                    self.state = "minigame"
+                else:
+                    self.notify("Тест-драйв возможен после ремонта (T рядом с готовым авто)", C_DIM)
+            elif k == pygame.K_b:
+                self.state = "shop"
+            elif k == pygame.K_TAB:
+                self.state = "inventory"
+            elif k == pygame.K_m:
+                self.state = "map"
+        elif self.state in ("shop", "inventory", "map"):
+            if k in (pygame.K_ESCAPE, pygame.K_b, pygame.K_TAB, pygame.K_m):
+                self.state = "playing"
+        elif self.state == "paused" and k == pygame.K_ESCAPE:
+            self.state = "playing"
+        elif self.state in ("settings", "controls", "about") and k == pygame.K_ESCAPE:
+            self.state = self.prev_state
+
+    def finish_minigame(self):
+        mg = self.mg
+        self.audio.loop("engine", False)
+        self.mg, self.state = None, "playing"
+        car = mg.car
+        if isinstance(mg, TestDriveGame):
+            self.stats["drive"] = self.stats.get("drive", 0) + 1
+            bonus = int(5000 * mg.quality)
+            self.add_money(bonus, car.x, car.y - 100)
+            self.satisf = clamp(self.satisf + 6 * mg.quality, 0, 100)
+            self.notify("Тест-драйв завершён! Клиенты в восторге.", C_GREEN)
+            return
+        if mg.failed:
+            return self.notify("Ремонт не удался — попробуйте ещё раз (деталь не потрачена)", C_RED)
+        self.parts[mg.fault] -= 1
+        self.complete_repair(car, mg.fault, mg.quality)
+        self.floaty("Качество " + str(int(mg.quality * 100)) + "%", car.x, car.y - 110, C_BLUE)
+
+    # ------------------------------------------------------------ интерфейс (immediate mode)
+    def button(self, surf, rect, label, cb, enabled=True, accent=C_ORANGE, size=20):
+        rect = pygame.Rect(rect)
+        hov = enabled and rect.collidepoint(pygame.mouse.get_pos())
+        rr(surf, accent if hov else (C_PANEL2 if enabled else (46, 48, 54)), rect, 10)
+        rr(surf, accent if enabled else C_LINE, rect, 10, 2)
+        draw_text(surf, label, rect.center, size, C_TEXT if enabled else C_DIM, True, "center")
+        if enabled:
+            self.hits.append((rect, cb))
+
+    def slider(self, surf, rect, label, get, set_):
+        rect = pygame.Rect(rect)
+        draw_text(surf, f"{label}: {int(get() * 100)}%", (rect.x, rect.y - 26), 18, C_TEXT)
+        rr(surf, (24, 26, 32), rect, 6)
+        rr(surf, C_BLUE, (rect.x, rect.y, rect.w * get(), rect.h), 6)
+        pygame.draw.circle(surf, C_ORANGE, (rect.x + rect.w * get(), rect.centery), 12)
+        self.sliders.append((rect, set_))
+
+    def go(self, st):
+        self.prev_state = self.state if self.state not in ("settings", "controls", "about") else self.prev_state
+        self.state = st
+
+    def bg_menu(self, surf):
+        gradient(surf, (0, 0, W, H), (20, 22, 28), (46, 50, 62))
+        for k in range(8):
+            pygame.draw.line(surf, (40, 44, 54), (0, 420 + k * 40), (W, 420 + k * 40), 1)
+        pygame.draw.rect(surf, (30, 33, 40), (0, 560, W, 160))
+        cls_list = list(SHAPES.keys())
+        for i, cls in enumerate(cls_list):
+            x = (self.t * (60 + i * 15) + i * 300) % (W + 600) - 300
+            surf.blit(render_car(cls, CAR_COLORS[i], (), 0, 0), (x - 150, 560 - 138 + 30))
+
+    def draw_menu(self, surf):
+        self.bg_menu(surf)
+        draw_text(surf, "CAR MECHANIC", (110, 90), 70, C_ORANGE, True, shadow=True)
+        draw_text(surf, "SIMULATOR", (114, 160), 52, C_BLUE, True, shadow=True)
+        draw_text(surf, "Симулятор автосервиса", (118, 225), 24, C_DIM)
+        items = [("Новая игра", self.new_game, True), ("Продолжить", self.load_game, self.saver.exists()),
+                 ("Настройки", lambda: self.go("settings"), True), ("Управление", lambda: self.go("controls"), True),
+                 ("Об игре", lambda: self.go("about"), True), ("Выход", lambda: setattr(self, "running", False), True)]
+        for i, (lab, cb, en) in enumerate(items):
+            self.button(surf, (110, 280 + i * 62, 340, 52), lab, cb, en, C_ORANGE if i < 2 else C_BLUE, 22)
+
+    def draw_settings(self, surf):
+        panel(surf, (340, 90, 600, 540), "Настройки")
+        a = self.audio
+        self.slider(surf, (380, 190, 520, 12), "Музыка", lambda: a.vol["music"], lambda v: a.vol.__setitem__("music", v) or a.apply_volumes())
+        self.slider(surf, (380, 260, 520, 12), "Эффекты", lambda: a.vol["sfx"], lambda v: a.vol.__setitem__("sfx", v))
+        self.slider(surf, (380, 330, 520, 12), "Голоса", lambda: a.vol["voice"], lambda v: a.vol.__setitem__("voice", v))
+
+        def tog_subs():
+            a.subs_on = not a.subs_on
+            self.save_settings()
+
+        def tog_auto():
+            self.settings["autosave"] = not self.settings.get("autosave", True)
+            self.save_settings()
+
+        def tog_fs():
+            pygame.display.toggle_fullscreen()
+            self.save_settings()
+        self.button(surf, (380, 380, 250, 48), "Субтитры: " + ("вкл" if a.subs_on else "выкл"), tog_subs, True, C_BLUE, 18)
+        self.button(surf, (650, 380, 250, 48), "Автосейв: " + ("вкл" if self.settings.get("autosave", True) else "выкл"), tog_auto, True, C_BLUE, 18)
+        self.button(surf, (380, 440, 520, 48), "Полноэкранный режим (F11)", tog_fs, True, C_BLUE, 18)
+        draw_text(surf, "Окно можно свободно растягивать — картинка подстроится.", (640, 505), 15, C_DIM, False, "center")
+        self.button(surf, (380, 545, 520, 52), "Назад", lambda: (self.save_settings(), setattr(self, "state", self.prev_state)), True, C_ORANGE, 22)
+
+    def draw_controls(self, surf):
+        panel(surf, (300, 60, 680, 610), "Управление")
+        rows = [("W A S D", "Передвижение"), ("Shift", "Бег"), ("E", "Принять клиента / выдать авто / капот"), ("F", "Диагностика автомобиля"),
+                ("R", "Начать ремонт (нужна деталь)"), ("T", "Тест-драйв готового авто"), ("B", "Магазин деталей и улучшений"),
+                ("Tab", "Инвентарь, достижения, рейтинг"), ("M", "Карта автосервиса"), ("Esc", "Пауза / назад"),
+                ("F11", "Полноэкранный режим"), ("Мышь", "Интерфейс и мини-игры")]
+        for i, (k, d) in enumerate(rows):
+            y = 130 + i * 38
+            rr(surf, C_PANEL2, (330, y, 130, 30), 8)
+            draw_text(surf, k, (395, y + 15), 17, C_ORANGE, True, "center")
+            draw_text(surf, d, (480, y + 4), 18)
+        self.button(surf, (480, 600, 320, 50), "Назад", lambda: setattr(self, "state", self.prev_state), True, C_ORANGE, 20)
+
+    def draw_about(self, surf):
+        panel(surf, (300, 100, 680, 500), "Об игре")
+        txt = ("Car Mechanic Simulator — учебный проект на Python и Pygame. Развивайте небольшой автосервис в большой "
+               "автомобильный центр: принимайте клиентов, проводите диагностику, покупайте запчасти, чините машины в "
+               "мини-играх, нанимайте сотрудников и улучшайте оборудование. Ремонт — это упрощённые игровые "
+               "головоломки, а не реальные инструкции. Автомобили, марки и персонажи вымышлены.")
+        for i, l in enumerate(wrap(txt, 19, 610)):
+            draw_text(surf, l, (330, 170 + i * 30), 19)
+        self.button(surf, (480, 520, 320, 50), "Назад", lambda: setattr(self, "state", self.prev_state), True, C_ORANGE, 20)
+
+    # --- игровой мир
+    def draw_world(self, surf):
+        surf.blit(self.garage.bg, (0, 0))
+        self.garage.draw_windows(surf, self.hour)
+        # ворота
+        g = self.gate_open
+        pygame.draw.rect(surf, (88, 94, 106), (0, LANE_Y - 120, 16, 120 * (1 - g * .9)))
+        draw_text(surf, "ВЪЕЗД", (4, LANE_Y + 6), 12, C_DIM)
+        ents = []
+        for car in self.cars:
+            ents.append((car.y + 1, "car", car))
+        for c in self.customers:
+            ents.append((c.y, "cust", c))
+        for e in self.employees:
+            ents.append((e.y, "emp", e))
+        ents.append((self.player.y, "pl", self.player))
+        ents.sort(key=lambda x: x[0])
+        for _, kind, o in ents:
+            if kind == "car":
+                o.draw(surf, self.t, o.bay is not None and o.bay.i in (2, 3))
+                if o.state == "parked":
+                    self.draw_car_marks(surf, o)
+            elif kind == "pl":
+                o.draw(surf)
+            elif kind == "emp":
+                o.draw(surf)
+            else:
+                o.draw(surf, self.t)
+        cust, car = self.find_targets()
+        for f in self.fx:
+            draw_text(surf, f[0], (f[1], f[2]), 20, f[3], True, "center", True)
+        self.garage.draw_night(surf, self.hour, self.upg, self.outage > 0)
+        # подсказка взаимодействия
+        hint = None
+        if car and not car.remaining:
+            hint = "E — выдать автомобиль   T — тест-драйв"
+        elif cust:
+            hint = "E — принять клиента"
+        elif car:
+            hint = "F — диагностика   R — ремонт   E — капот"
+        if hint:
+            tw = font(16, True).size(hint)[0] + 20
+            box = pygame.Rect(0, 0, tw, 28)
+            box.midbottom = (clamp(self.player.x, tw // 2 + 4, W - tw // 2 - 4), self.player.y - 92)
+            blend(surf, (20, 22, 28, 235), box, "rect", 8)
+            draw_text(surf, hint, box.center, 16, C_TEXT, True, "center")
+
+    def draw_car_marks(self, surf, car):
+        x, y = car.x, car.y - 110
+        if self.diag and self.diag["car"] is car:
+            f = self.diag["t"] / self.diag["dur"]
+            rr(surf, (20, 22, 28), (x - 55, y - 16, 110, 12), 6)
+            rr(surf, C_BLUE, (x - 53, y - 14, 106 * f, 8), 4)
+            draw_text(surf, "Диагностика...", (x, y - 30), 14, C_BLUE, True, "center", True)
+            return
+        tot = len(car.faults)
+        done = len(car.fixed)
+        rr(surf, (20, 22, 28), (x - 55, y - 8, 110, 12), 6)
+        rr(surf, C_GREEN if done == tot else C_ORANGE, (x - 53, y - 6, 106 * done / tot, 8), 4)
+        label = car.model + (" ★" if car.rare else "")
+        draw_text(surf, label, (x, y - 22), 14, C_GOLD if car.rare else C_TEXT, True, "center", True)
+        if not car.diagnosed:
+            draw_text(surf, "? нужна диагностика", (x, y + 10), 12, C_DIM, False, "center", True)
+
+    def draw_hud(self, surf):
+        gradient(surf, (0, 0, W, HUD_H), (44, 48, 58), (30, 33, 40))
+        pygame.draw.line(surf, C_ORANGE, (0, HUD_H - 1), (W, HUD_H - 1), 2)
+        pygame.draw.circle(surf, C_GOLD, (28, 28), 12)
+        draw_text(surf, "$", (28, 28), 16, (60, 40, 0), True, "center")
+        draw_text(surf, money(self.money), (48, 14), 24, C_TEXT, True)
+        # уровень
+        draw_text(surf, f"Ур. {self.level}", (270, 8), 18, C_ORANGE, True)
+        rr(surf, (20, 22, 28), (270, 34, 110, 9), 4)
+        rr(surf, C_ORANGE, (270, 34, 110 * self.xp / (self.level * 120), 9), 4)
+        # репутация
+        draw_text(surf, f"Репутация {self.rep:.0f}", (410, 8), 18, C_BLUE, True)
+        rr(surf, (20, 22, 28), (410, 34, 130, 9), 4)
+        rr(surf, C_BLUE, (410, 34, 130 * self.rep / 100, 9), 4)
+        draw_text(surf, f"Клиенты {self.satisf:.0f}%", (570, 8), 18, C_GREEN, True)
+        rr(surf, (20, 22, 28), (570, 34, 110, 9), 4)
+        rr(surf, C_GREEN, (570, 34, 110 * self.satisf / 100, 9), 4)
+        hh, mm = int(self.hour), int(self.minutes % 60)
+        draw_text(surf, f"День {self.day}   {hh:02d}:{mm:02d}", (1250, 8), 22, C_TEXT, True, "topright")
+        draw_text(surf, "B магазин · Tab инвентарь · M карта · Esc пауза", (1250, 34), 13, C_DIM, False, "topright")
+        # задание
+        t = self.task
+        prog = min(self.task_progress(), t["goal"])
+        pr = pygame.Rect(8, HUD_H + 8, 262, 62)
+        rr(surf, (20, 22, 28), pr, 10)
+        rr(surf, C_GREEN if t["done"] else C_LINE, pr, 10, 2)
+        draw_text(surf, "Задание дня" + (" ✓" if t["done"] else ""), (pr.x + 12, pr.y + 6), 14, C_GOLD, True)
+        draw_text(surf, t["text"][:34], (pr.x + 12, pr.y + 24), 14)
+        rr(surf, (40, 44, 52), (pr.x + 12, pr.y + 46, 238, 7), 3)
+        rr(surf, C_GOLD, (pr.x + 12, pr.y + 46, 238 * prog / t["goal"], 7), 3)
+        # текущий автомобиль
+        _, car = self.find_targets()
+        if car:
+            cr = pygame.Rect(8, HUD_H + 76, 262, 90)
+            rr(surf, (20, 22, 28), cr, 10)
+            rr(surf, C_ORANGE, cr, 10, 2)
+            draw_text(surf, f"{car.model} · {car.cls}", (cr.x + 12, cr.y + 6), 16, C_TEXT, True)
+            if car.diagnosed:
+                rem = car.remaining
+                draw_text(surf, ("Далее: " + FAULTS[rem[0]]["name"]) if rem else "Всё исправлено!", (cr.x + 12, cr.y + 30), 15, C_ORANGE)
+                if rem:
+                    have = self.parts.get(rem[0], 0)
+                    draw_text(surf, f"Деталь: {FAULTS[rem[0]]['part']} (есть: {have})", (cr.x + 12, cr.y + 52), 14, C_GREEN if have else C_RED)
+            else:
+                draw_text(surf, "Нужна диагностика (F)", (cr.x + 12, cr.y + 30), 15, C_DIM)
+            rr(surf, (40, 44, 52), (cr.x + 12, cr.y + 74, 238, 8), 4)
+            rr(surf, C_GREEN, (cr.x + 12, cr.y + 74, 238 * len(car.fixed) / len(car.faults), 8), 4)
+        # уведомления
+        for i, (s, col, life) in enumerate(reversed(self.notes)):
+            w = min(560, font(16).size(s)[0] + 30)
+            r = pygame.Rect(W - w - 14, HUD_H + 14 + i * 40, w, 34)
+            blend(surf, (20, 22, 28, int(235 * min(1, life))), r, "rect", 8)
+            pygame.draw.rect(surf, col, (r.x, r.y + 4, 4, r.h - 8))
+            draw_text(surf, s, (r.x + 14, r.centery), 16, col if col != C_DIM else C_TEXT, False, "midleft")
+        self.draw_minimap(surf, pygame.Rect(W - 204, H - 134, 190, 120))
+        # субтитры
+        subs = self.audio.current_subs()
+        for i, s in enumerate(subs):
+            name, col = SPEAKERS[s["who"]]
+            full = f"{name}: {s['text']}"
+            w = min(900, font(20).size(full)[0] + 30)
+            r = pygame.Rect((W - w) // 2, H - 70 - i * 40, w, 36)
+            blend(surf, (14, 16, 20, 220), r, "rect", 10)
+            draw_text(surf, name + ":", (r.x + 14, r.centery), 20, col, True, "midleft")
+            draw_text(surf, s["text"], (r.x + 14 + font(20, True).size(name + ": ")[0], r.centery), 20, C_TEXT, False, "midleft")
+
+    def draw_minimap(self, surf, rect, big=False):
+        blend(surf, (20, 22, 28, 225), rect, "rect", 10)
+        rr(surf, C_LINE, rect, 10, 2)
+        sx, sy = rect.w / W, (rect.h - (0 if big else 0)) / (H - HUD_H)
+        def mp(x, y):
+            return rect.x + x * sx, rect.y + (y - HUD_H) * sy
+        for b in self.garage.bays:
+            ok = self.garage.unlocked(b.i, self.upg)
+            col = (50, 54, 62) if not ok else (C_GREEN if (b.car and not b.car.remaining) else C_ORANGE if b.car else (92, 98, 110))
+            x, y = mp(b.rect.x, b.rect.y)
+            rr(surf, col, (x, y, b.rect.w * sx, b.rect.h * sy), 3)
+            if big and ok:
+                draw_text(surf, f"Место {b.i + 1}" + (f": {b.car.model}" if b.car else ": свободно"), (x + 6, y + 6), 15, C_TEXT, True)
+        x, y = mp(DESK.x, DESK.y)
+        rr(surf, (130, 90, 58), (x, y, DESK.w * sx, DESK.h * sy), 2)
+        for c in self.customers:
+            pygame.draw.circle(surf, C_GOLD if c.vip else (230, 230, 240), mp(c.x, c.y), 4 if big else 2)
+        for e in self.employees:
+            pygame.draw.circle(surf, C_BLUE, mp(e.x, e.y), 5 if big else 3)
+        pygame.draw.circle(surf, C_ORANGE, mp(self.player.x, self.player.y), 7 if big else 4)
+
+    # --- оверлеи
+    def dim(self, surf, a=170):
+        ov = pygame.Surface((W, H), pygame.SRCALPHA)
+        ov.fill((8, 10, 14, a))
+        surf.blit(ov, (0, 0))
+
+    def draw_pause(self, surf):
+        self.dim(surf)
+        panel(surf, (470, 160, 340, 400), "Пауза")
+        self.button(surf, (500, 240, 280, 50), "Продолжить", lambda: setattr(self, "state", "playing"))
+        self.button(surf, (500, 302, 280, 50), "Сохранить игру", self.save_game, True, C_BLUE)
+        self.button(surf, (500, 364, 280, 50), "Настройки", lambda: self.go("settings"), True, C_BLUE)
+        self.button(surf, (500, 426, 280, 50), "Управление", lambda: self.go("controls"), True, C_BLUE)
+        self.button(surf, (500, 488, 280, 50), "В главное меню", lambda: (self.save_game(True), setattr(self, "state", "menu")), True, C_RED)
+
+    def draw_shop(self, surf):
+        self.dim(surf, 200)
+        panel(surf, (100, 60, 1080, 610), "Магазин")
+        if self.discount < 1:
+            draw_text(surf, "СКИДКА 20%!", (1150, 24 + 60), 20, C_GOLD, True, "topright")
+        draw_text(surf, "Баланс: " + money(self.money), (1150, 90), 20, C_GREEN, True, "topright")
+        for i, (key, lab) in enumerate((("parts", "Запчасти"), ("upg", "Улучшения"), ("staff", "Персонал"))):
+            self.button(surf, (260 + i * 170, 70, 160, 40), lab, lambda k=key: setattr(self, "shop_tab", k), True, C_ORANGE if self.shop_tab == key else C_BLUE, 18)
+        top = 130
+        if self.shop_tab == "parts":
+            for i, (f, d) in enumerate(FAULTS.items()):
+                col, row = i // 5, i % 5
+                r = pygame.Rect(125 + col * 540, top + row * 94, 520, 84)
+                rr(surf, C_PANEL2, r, 12)
+                draw_text(surf, d["part"], (r.x + 14, r.y + 8), 19, C_TEXT, True)
+                draw_text(surf, f"для: {d['name']}", (r.x + 14, r.y + 34), 14, C_DIM)
+                draw_text(surf, f"В наличии: {self.parts.get(f, 0)}", (r.x + 14, r.y + 56), 15, C_GREEN if self.parts.get(f) else C_DIM)
+                price = int(d["price"] * self.discount)
+                self.button(surf, (r.right - 220, r.y + 14, 100, 56), f"{money(price)}", lambda f=f: self.buy_part(f), self.money >= price, C_ORANGE, 14)
+                self.button(surf, (r.right - 110, r.y + 14, 96, 56), "x3", lambda f=f: self.buy_part(f, 3), self.money >= price * 3, C_BLUE, 18)
+        elif self.shop_tab == "upg":
+            for i, (key, (name, desc, prices, lv_req)) in enumerate(UPGRADES.items()):
+                col, row = i // 4, i % 4
+                r = pygame.Rect(125 + col * 540, top + row * 120, 520, 108)
+                lv = self.upg.get(key, 0)
+                rr(surf, C_PANEL2, r, 12)
+                draw_text(surf, f"{name}  ({lv}/{len(prices)})", (r.x + 14, r.y + 8), 19, C_TEXT, True)
+                for j, l in enumerate(wrap(desc, 14, 330)):
+                    draw_text(surf, l, (r.x + 14, r.y + 36 + j * 18), 14, C_DIM)
+                price = Shop.upgrade_price(key, lv)
+                if price is None:
+                    draw_text(surf, "МАКС.", (r.right - 100, r.centery), 20, C_GREEN, True, "center")
+                else:
+                    price = int(price * self.discount)
+                    locked = self.level < lv_req
+                    draw_text(surf, f"Нужен ур. {lv_req}" if locked else "", (r.x + 14, r.bottom - 22), 13, C_RED)
+                    self.button(surf, (r.right - 170, r.y + 26, 156, 56), money(price), lambda k=key: self.upgrade_buy(k), self.money >= price and not locked, C_ORANGE, 16)
+        else:
+            draw_text(surf, "Кандидаты (обновляются каждый день)", (125, 125), 18, C_DIM)
+            for i, c in enumerate(self.shop.candidates):
+                r = pygame.Rect(125, 155 + i * 76, 1030, 66)
+                rr(surf, C_PANEL2, r, 12)
+                draw_text(surf, c["name"], (r.x + 14, r.y + 8), 20, C_TEXT, True)
+                draw_text(surf, "Навык: " + "★" * c["skill"] + "☆" * (3 - c["skill"]) + f"    Зарплата: {money(c['salary'])}/день", (r.x + 14, r.y + 36), 15, C_DIM)
+                self.button(surf, (r.right - 220, r.y + 8, 206, 50), f"Нанять {money(c['cost'])}", lambda c=c: self.hire(c), self.money >= c["cost"] and len(self.employees) < 4, C_ORANGE, 15)
+            draw_text(surf, "Ваша команда (сотрудники сами принимают клиентов, чинят и выдают машины):", (125, 395), 18, C_DIM)
+            for i, e in enumerate(self.employees):
+                r = pygame.Rect(125 + (i % 2) * 520, 430 + (i // 2) * 76, 510, 66)
+                rr(surf, C_PANEL2, r, 12)
+                draw_text(surf, f"{e.name}  " + "★" * e.skill, (r.x + 14, r.y + 8), 18, C_TEXT, True)
+                draw_text(surf, f"{money(e.salary)}/день", (r.x + 14, r.y + 36), 14, C_DIM)
+                self.button(surf, (r.right - 130, r.y + 12, 116, 42), "Уволить", lambda e=e: self.fire(e), True, C_RED, 15)
+        draw_text(surf, "B / Esc — закрыть", (1150, 640), 14, C_DIM, False, "topright")
+
+    def draw_inventory(self, surf):
+        self.dim(surf, 200)
+        panel(surf, (80, 50, 1120, 630), "Инвентарь и статистика")
+        draw_text(surf, "Запчасти", (110, 120), 20, C_ORANGE, True)
+        for i, (f, d) in enumerate(FAULTS.items()):
+            n = self.parts.get(f, 0)
+            draw_text(surf, f"{d['part']}: {n}", (110, 155 + i * 28), 16, C_TEXT if n else C_DIM)
+        draw_text(surf, "Инструменты и оборудование", (110, 450), 20, C_ORANGE, True)
+        owned = [f"{UPGRADES[k][0]} ×{v}" for k, v in self.upg.items() if v] or ["пока ничего"]
+        for i, o in enumerate(owned[:7]):
+            draw_text(surf, o, (110, 485 + i * 24), 15)
+        draw_text(surf, "Достижения", (440, 120), 20, C_ORANGE, True)
+        for i, (k, (n, d, _)) in enumerate(ACHIEVEMENTS.items()):
+            got = k in self.achv
+            draw_text(surf, ("✔ " if got else "• ") + n, (440, 155 + i * 44), 17, C_GOLD if got else C_DIM, True)
+            draw_text(surf, d, (460, 176 + i * 44), 13, C_DIM)
+        draw_text(surf, "Статистика", (800, 120), 20, C_ORANGE, True)
+        st = [("Выполнено заказов", self.orders_done), ("Заработано всего", money(self.stats.get("earned", 0))), ("Ремонтов", self.stats.get("repairs", 0)),
+              ("Диагностик", self.stats.get("diag", 0)), ("Сотрудников", len(self.employees)), ("Сегодня заработано", money(self.daily["earned"]))]
+        for i, (a, b) in enumerate(st):
+            draw_text(surf, f"{a}: {b}", (800, 155 + i * 26), 16)
+        draw_text(surf, "Рейтинг автосервисов", (800, 340), 20, C_ORANGE, True)
+        table = sorted(RIVALS + [("ВАШ СЕРВИС", self.rep)], key=lambda x: -x[1])
+        for i, (n, v) in enumerate(table):
+            me = n == "ВАШ СЕРВИС"
+            draw_text(surf, f"{i + 1}. {n} — {v:.0f}", (800, 375 + i * 26), 16, C_ORANGE if me else C_TEXT, me)
+        rank = [r for r in RANKS if self.rep >= r[0]][-1][1]
+        draw_text(surf, f"Ваш ранг: {rank}", (800, 545), 17, C_GOLD, True)
+        draw_text(surf, "Tab / Esc — закрыть", (1180, 640), 14, C_DIM, False, "topright")
+
+    def draw_map(self, surf):
+        self.dim(surf, 200)
+        panel(surf, (140, 60, 1000, 600), "Карта автосервиса")
+        self.draw_minimap(surf, pygame.Rect(180, 130, 920, 440), True)
+        draw_text(surf, "● вы   ● сотрудники   ● клиенты      оранжевое — машина в работе, зелёное — готова", (180, 585), 16, C_DIM)
+        draw_text(surf, "M / Esc — закрыть", (1110, 625), 14, C_DIM, False, "topright")
+
+    def draw_daystats(self, surf):
+        self.dim(surf, 210)
+        s = self.summary
+        panel(surf, (400, 100, 480, 520), f"Итоги дня {s['day']}")
+        rows = [("Доход", money(s["earned"]), C_GREEN), ("Расходы", money(s["expenses"]), C_RED), ("из них зарплаты", money(s["salary"]), C_DIM),
+                ("Обслужено авто", s["cars"], C_TEXT), ("Ремонтов", s["repairs"], C_TEXT), ("Диагностик", s["diag"], C_TEXT),
+                ("Потеряно клиентов", s["lost"], C_RED if s["lost"] else C_TEXT), ("Репутация", f"{s['rep']:.0f}", C_BLUE),
+                ("Удовлетворённость", f"{s['satisf']:.0f}%", C_GREEN)]
+        for i, (a, b, c) in enumerate(rows):
+            draw_text(surf, a, (430, 170 + i * 36), 19, C_DIM)
+            draw_text(surf, b, (850, 170 + i * 36), 19, c, True, "topright")
+        draw_text(surf, f"Баланс: {money(self.money)}", (640, 510), 22, C_GOLD, True, "center")
+        self.button(surf, (500, 548, 280, 50), "Новый день", lambda: setattr(self, "state", "playing"))
+
+    # ------------------------------------------------------------ главный цикл
+    def draw(self):
+        s = self.screen
+        self.hits, self.sliders = [], []
+        st = self.state
+        if st == "menu":
+            self.draw_menu(s)
+        elif st in ("settings", "controls", "about"):
+            (self.bg_menu(s) if self.prev_state == "menu" else (self.draw_world(s), self.dim(s)))
+            getattr(self, "draw_" + st)(s)
+        else:
+            self.draw_world(s)
+            self.draw_hud(s)
+            if st == "paused":
+                self.draw_pause(s)
+            elif st == "shop":
+                self.draw_shop(s)
+            elif st == "inventory":
+                self.draw_inventory(s)
+            elif st == "map":
+                self.draw_map(s)
+            elif st == "daystats":
+                self.draw_daystats(s)
+            elif st == "minigame" and self.mg:
+                self.mg.draw(s)
+        pygame.display.flip()
+
+    def run(self):
+        while self.running:
+            dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
+            self.t += dt
+            for e in pygame.event.get():
+                self.handle_event(e)
+            if self.state == "playing":
+                self.update_play(dt)
+            elif self.state == "minigame" and self.mg:
+                self.mg.update(dt)
+                if self.mg.done and self.mg.end_t > 1.5:
+                    self.finish_minigame()
+            elif self.state in ("shop", "inventory", "map", "paused", "daystats"):
+                for n in self.notes:
+                    n[2] -= dt
+            self.draw()
+        if self.state != "menu":
+            self.save_game(True)
+        self.save_settings()
+        pygame.quit()
+
+
+def car_faults(car):
+    return car.faults
+
+
+if __name__ == "__main__":
+    Game().run()
